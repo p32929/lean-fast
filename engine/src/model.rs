@@ -42,19 +42,23 @@ impl<'a> Mat<'a> {
         let mut w = vec![0f32; 2 * CHUNK];
         let mut acc = vec![0f32; 2 * m];
         let mut part = vec![0f32; 2 * m];
+        // token slices for every chunk, built once per call (not per row)
+        let xcs: Vec<Vec<&[f32]>> = (0..self.cols).step_by(CHUNK).map(|c0| {
+            let n = CHUNK.min(self.cols - c0);
+            (0..m).map(|i| &xs[i * self.cols + c0..i * self.cols + c0 + n]).collect()
+        }).collect();
         let mut r = r0;
         while r < r1 {
             let nr = (r1 - r).min(2);
             acc.iter_mut().for_each(|a| *a = 0.0);
-            for c0 in (0..self.cols).step_by(CHUNK) {
+            for (ci, c0) in (0..self.cols).step_by(CHUNK).enumerate() {
                 let n = CHUNK.min(self.cols - c0);
                 for k in 0..nr {
                     let row = self.row16(r + k);
                     for (wj, &h) in w[k * CHUNK..k * CHUNK + n].iter_mut().zip(&row[c0..c0 + n]) { *wj = bf16(h); }
                 }
-                let wr: Vec<&[f32]> = (0..nr).map(|k| &w[k * CHUNK..k * CHUNK + n]).collect();
-                let xc: Vec<&[f32]> = (0..m).map(|i| &xs[i * self.cols + c0..i * self.cols + c0 + n]).collect();
-                kern::r2t2(&wr, &xc, &mut part[..nr * m]);
+                let wr: [&[f32]; 2] = [&w[..n], &w[CHUNK..CHUNK + n]];
+                kern::r2t2(&wr[..nr], &xcs[ci], &mut part[..nr * m]);
                 for (a, p) in acc.iter_mut().zip(&part[..nr * m]) { *a += p; }
             }
             for k in 0..nr { for i in 0..m { unsafe { *ys.ptr().add(i * ystride + r + k) = acc[k * m + i]; } } }
