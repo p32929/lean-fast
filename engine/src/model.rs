@@ -46,9 +46,17 @@ impl<'a> Mat<'a> {
             for c0 in (0..self.cols).step_by(CHUNK) {
                 let n = CHUNK.min(self.cols - c0);
                 for (wj, &h) in w[..n].iter_mut().zip(&row[c0..c0 + n]) { *wj = bf16(h); }
-                for (i, a) in acc.iter_mut().enumerate() {
-                    *a += dot(&w[..n], &xs[i * self.cols + c0..i * self.cols + c0 + n]);
+                // two tokens per pass over the converted weights; each token's sum keeps its own fixed order
+                let mut i = 0;
+                while i + 1 < m {
+                    let xa = &xs[i * self.cols + c0..i * self.cols + c0 + n];
+                    let xb = &xs[(i + 1) * self.cols + c0..(i + 1) * self.cols + c0 + n];
+                    let (da, db) = dot2(&w[..n], xa, xb);
+                    acc[i] += da;
+                    acc[i + 1] += db;
+                    i += 2;
                 }
+                if i < m { acc[i] += dot(&w[..n], &xs[i * self.cols + c0..i * self.cols + c0 + n]); }
             }
             for (i, a) in acc.iter().enumerate() { unsafe { *ys.ptr().add(i * ystride + r) = *a; } }
         }
@@ -85,6 +93,19 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
         for i in 0..L { acc[i] += x[i] * y[i]; }
     }
     finish(acc, ra.iter().zip(rb).map(|(x, y)| x * y))
+}
+
+/// `dot(w, a)` and `dot(w, b)` in one pass: identical per-token operations, weights loaded once.
+#[inline(always)]
+pub fn dot2(w: &[f32], a: &[f32], b: &[f32]) -> (f32, f32) {
+    let (mut sa, mut sb) = ([0f32; L], [0f32; L]);
+    let (cw, ca, cb) = (w.chunks_exact(L), a.chunks_exact(L), b.chunks_exact(L));
+    let (rw, ra, rb) = (cw.remainder(), ca.remainder(), cb.remainder());
+    for ((x, y), z) in cw.zip(ca).zip(cb) {
+        let (x, y, z): (&[f32; L], &[f32; L], &[f32; L]) = (x.try_into().unwrap(), y.try_into().unwrap(), z.try_into().unwrap());
+        for i in 0..L { sa[i] += x[i] * y[i]; sb[i] += x[i] * z[i]; }
+    }
+    (finish(sa, rw.iter().zip(ra).map(|(x, y)| x * y)), finish(sb, rw.iter().zip(rb).map(|(x, z)| x * z)))
 }
 
 /// Pairwise tree sum of the lanes (fixed order), then the leftover tail in order.
