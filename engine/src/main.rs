@@ -17,7 +17,7 @@ use tokenizer::Tokenizer;
 const USAGE: &str = "lf generate --model DIR --prompt TEXT [--tokens N] [--think]
 lf check    --model DIR                      (batch == one-at-a-time, bit for bit)
 lf cost     --model DIR                      (time to check k tokens in one pass vs 1)
-lf bench    --model DIR [--draft DIR] [--tokens N]
+lf bench    --model DIR [--draft DIR] [--self] [--tokens N]   (--self: the model guesses for itself, sparsely)
 lf serve    --model DIR [--draft DIR] [--guess N] [--addr 0.0.0.0:8080]   (OpenAI-compatible API)
 common:     --threads N";
 
@@ -81,8 +81,13 @@ fn main() {
         }
         Some("bench") => {
             let dst = opt.get("draft").map(|d| SafeTensors::open_dir(d));
-            let dmodel = opt.get("draft").zip(dst.as_ref()).map(|(d, s)| Model::load(s, &read(d, "config.json")));
-            bench(&model, dmodel.as_ref(), &pool, &tok, tokens, threads);
+            let mut dmodel = opt.get("draft").zip(dst.as_ref()).map(|(d, s)| Model::load(s, &read(d, "config.json")));
+            if let Some(dm) = dmodel.as_mut() { dm.enable_sparse(); }
+            // self-guessing: a second handle on the same file, made sparse (weights shared via the OS page cache)
+            let sst = SafeTensors::open_dir(dir);
+            let mut selfm = Model::load(&sst, &read(dir, "config.json"));
+            if opt.contains_key("self") { selfm.enable_sparse(); }
+            bench(&model, dmodel.as_ref(), opt.contains_key("self").then_some(&selfm), &pool, &tok, tokens, threads);
         }
         Some("serve") => {
             let dst = opt.get("draft").map(|d| SafeTensors::open_dir(d));
@@ -136,7 +141,7 @@ fn check(model: &Model, pool: &Pool, tok: &Tokenizer) {
     println!("text: {}", tok.decode(&seq[prompt.len()..]));
 }
 
-fn bench<'a>(model: &Model, draft: Option<&'a Model<'a>>, pool: &Pool, tok: &Tokenizer, tokens: usize, threads: usize) {
+fn bench<'a>(model: &Model, draft: Option<&'a Model<'a>>, selfm: Option<&'a Model<'a>>, pool: &Pool, tok: &Tokenizer, tokens: usize, threads: usize) {
     let prompts: Vec<_> = PROMPTS.iter().map(|(n, p)| (*n, tok.encode(&chat(p, false)))).collect();
     let mut configs: Vec<(String, Box<dyn Fn() -> Guesser<'a> + 'a>)> = vec![
         ("normal".into(), Box::new(|| Guesser::None)),
@@ -145,8 +150,16 @@ fn bench<'a>(model: &Model, draft: Option<&'a Model<'a>>, pool: &Pool, tok: &Tok
         ("ngram <=4".into(), Box::new(|| Guesser::Ngram { n: 4, k: 4 })),
     ];
     if let Some(dm) = draft {
-        for n in [1, 2, 3, 4] {
-            configs.push((format!("draft n={n}"), Box::new(move || Guesser::Draft { model: dm, cache: dm.new_cache(), n })));
+        for n in [2, 3, 4] {
+            configs.push((format!("draft n={n}"), Box::new(move || Guesser::Draft { model: dm, cache: dm.new_cache(), n, keep: 1.0, vocab: usize::MAX })));
+        }
+        for (keep, n) in [(0.5, 3), (0.3, 3)] {
+            configs.push((format!("draft sparse {keep} n={n}"), Box::new(move || Guesser::Draft { model: dm, cache: dm.new_cache(), n, keep, vocab: 32768 })));
+        }
+    }
+    if let Some(sm) = selfm {
+        for (keep, n) in [(0.5, 2), (0.5, 3), (0.3, 3), (0.2, 3)] {
+            configs.push((format!("self sparse {keep} n={n}"), Box::new(move || Guesser::Draft { model: sm, cache: sm.new_cache(), n, keep, vocab: 32768 })));
         }
     }
     println!("# {threads} threads, {tokens} tokens per prompt");
@@ -165,7 +178,7 @@ fn bench<'a>(model: &Model, draft: Option<&'a Model<'a>>, pool: &Pool, tok: &Tok
         let total = |r: &[(Vec<u32>, f64)]| r.iter().map(|x| x.0.len() as f64).sum::<f64>() / r.iter().map(|x| x.0.len() as f64 / x.1).sum::<f64>();
         let (t, bt) = (total(&res), total(&base));
         let per: Vec<String> = prompts.iter().zip(res.iter().zip(&base)).map(|((n, _), (r, b))| format!("{n}: {:.2}x", r.1 / b.1)).collect();
-        println!("{name:14} identical={same:<5} {t:6.2} tok/s ({:.2}x)  {}  | guesses right {acc}/{drafted}, {steps} steps",
+        println!("{name:20} identical={same:<5} {t:6.2} tok/s ({:.2}x)  {}  | guesses right {acc}/{drafted}, {steps} steps",
                  t / bt, per.join("  "));
     }
 }

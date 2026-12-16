@@ -14,8 +14,10 @@ pub enum Guesser<'a> {
     /// copy what followed the most recent earlier occurrence of the last few tokens.
     /// `k` adapts: doubles after a fully accepted guess, shrinks to (accepted + 1) after a miss.
     Ngram { n: usize, k: usize },
-    /// a smaller model of the same family guesses n tokens greedily
-    Draft { model: &'a Model<'a>, cache: Cache, n: usize },
+    /// a model of the same family (smaller, or the same model) guesses n tokens greedily.
+    /// keep < 1: it reads only the weights of each layer's largest `keep` fraction of inputs and scores only the
+    /// first `vocab` tokens (a mixture-of-experts-style reader); keep = 1: a normal dense model.
+    Draft { model: &'a Model<'a>, cache: Cache, n: usize, keep: f32, vocab: usize },
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -43,7 +45,7 @@ pub fn generate(model: &Model, pool: &Pool, prompt: &[u32], max_tokens: usize, g
     model.forward(pool, &mut cache, &prompt[..p - 1], &[]);
     if let Guesser::Draft { model: dm, cache: dc, .. } = guesser {
         *dc = dm.new_cache();
-        dm.forward(pool, dc, &prompt[..p - 1], &[]);
+        dm.forward(pool, dc, &prompt[..p - 1], &[]);   // prompt read densely; only guessing is sparse
     }
     let mut seq = prompt.to_vec();
     let mut st = Stats::default();
@@ -53,15 +55,26 @@ pub fn generate(model: &Model, pool: &Pool, prompt: &[u32], max_tokens: usize, g
         let draft: Vec<u32> = match guesser {
             Guesser::None => Vec::new(),
             Guesser::Ngram { n, k: cur } => ngram(&seq, (*n).min(*cur).min(k)),
-            Guesser::Draft { model: dm, cache: dc, n } => {
+            Guesser::Draft { model: dm, cache: dc, n, keep, vocab } => {
                 let mut d = Vec::new();
-                // the draft model catches up on tokens it has not read yet, then guesses one at a time
-                let mut feed: Vec<u32> = seq[dc.len..].to_vec();
-                for _ in 0..(*n).min(k) {
-                    let l = dm.forward(pool, dc, &feed, &[feed.len() - 1]);
-                    let t = argmax(&l);
-                    d.push(t);
-                    feed = vec![t];
+                // the guesser catches up on tokens it has not read yet, then guesses one at a time
+                let feed: Vec<u32> = seq[dc.len..].to_vec();
+                if *keep >= 1.0 {
+                    let mut feed = feed;
+                    for _ in 0..(*n).min(k) {
+                        let l = dm.forward(pool, dc, &feed, &[feed.len() - 1]);
+                        let t = argmax(&l);
+                        d.push(t);
+                        feed = vec![t];
+                    }
+                } else {
+                    let mut l = Vec::new();
+                    for &t in &feed { l = dm.forward_sparse(pool, dc, t, *keep, *vocab); }
+                    for i in 0..(*n).min(k) {
+                        let t = argmax(&l);
+                        d.push(t);
+                        if i + 1 < (*n).min(k) { l = dm.forward_sparse(pool, dc, t, *keep, *vocab); }
+                    }
                 }
                 d
             }

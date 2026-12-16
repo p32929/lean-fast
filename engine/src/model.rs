@@ -105,8 +105,52 @@ struct Layer<'a> {
     q: Mat<'a>, k: Mat<'a>, v: Mat<'a>, o: Mat<'a>, gate: Mat<'a>, up: Mat<'a>, down: Mat<'a>,
 }
 
+/// Weights stored transposed (input-major) for the sparse guesser: input j's weights are one contiguous row,
+/// so skipping input j means never reading those bytes.
+pub struct MatT { data: Vec<u16>, ins: usize, outs: usize }
+
+impl MatT {
+    fn from(m: &Mat) -> MatT {
+        let mut data = vec![0u16; m.rows * m.cols];
+        for r in 0..m.rows {
+            let row = m.row16(r);
+            for (c, &h) in row.iter().enumerate() { data[c * m.rows + r] = h; }
+        }
+        MatT { data, ins: m.cols, outs: m.rows }
+    }
+
+    /// y = W·x using only the inputs listed in `keep` (reads keep.len()/ins of the weights).
+    fn sparse_mv(&self, pool: &Pool, x: &[f32], keep: &[usize], y: &mut [f32]) {
+        let out = Out(y.as_mut_ptr());
+        let nt = pool.threads();
+        pool.run(|t| {
+            let (o0, o1) = (self.outs * t / nt, self.outs * (t + 1) / nt);
+            let ys = unsafe { std::slice::from_raw_parts_mut(out.ptr().add(o0), o1 - o0) };
+            ys.iter_mut().for_each(|v| *v = 0.0);
+            for &j in keep {
+                let xj = x[j];
+                let row = &self.data[j * self.outs + o0..j * self.outs + o1];
+                for (yo, &h) in ys.iter_mut().zip(row) { *yo += xj * bf16(h); }
+            }
+        });
+    }
+}
+
+/// Indices of the `frac` largest-magnitude entries of x (the "experts" this token uses).
+fn top_inputs(x: &[f32], frac: f32) -> Vec<usize> {
+    let k = ((x.len() as f32 * frac).ceil() as usize).clamp(1, x.len());
+    let mut idx: Vec<usize> = (0..x.len()).collect();
+    if k < x.len() { idx.select_nth_unstable_by(k - 1, |&a, &b| x[b].abs().total_cmp(&x[a].abs())); }
+    idx.truncate(k);
+    idx.sort_unstable();   // read memory in order
+    idx
+}
+
+struct LayerT { q: MatT, k: MatT, v: MatT, o: MatT, gate: MatT, up: MatT, down: MatT }
+
 pub struct Model<'a> {
     pub cfg: Config,
+    sparse: Vec<LayerT>,
     embed: Mat<'a>,
     head: Mat<'a>,
     norm: Vec<f32>,
@@ -156,7 +200,55 @@ impl<'a> Model<'a> {
                    else { Mat::new(st.bf16("model.embed_tokens.weight")) };   // tied embeddings
         let hd = cfg.head_dim;
         let inv_freq = (0..hd / 2).map(|i| (cfg.rope_theta as f64).powf(-2.0 * i as f64 / hd as f64) as f32).collect();
-        Model { norm: st.f32_vec("model.norm.weight"), cfg, embed, head, layers, inv_freq }
+        Model { norm: st.f32_vec("model.norm.weight"), cfg, embed, head, layers, inv_freq, sparse: Vec::new() }
+    }
+
+    /// Build the transposed copies the sparse guesser reads from (extra memory: one copy of the layer weights).
+    pub fn enable_sparse(&mut self) {
+        self.sparse = self.layers.iter().map(|l| LayerT {
+            q: MatT::from(&l.q), k: MatT::from(&l.k), v: MatT::from(&l.v), o: MatT::from(&l.o),
+            gate: MatT::from(&l.gate), up: MatT::from(&l.up), down: MatT::from(&l.down),
+        }).collect();
+    }
+
+    /// Guesser forward for ONE token: every matrix reads only the weights of its `keep` largest inputs, and
+    /// scores only the first `vocab` tokens. Approximate on purpose: the full model checks every guess.
+    pub fn forward_sparse(&self, pool: &Pool, cache: &mut Cache, token: u32, keep: f32, vocab: usize) -> Vec<f32> {
+        let c = &self.cfg;
+        let (h, hd) = (c.hidden, c.head_dim);
+        let (qd, kvd) = (c.heads * hd, c.kv_heads * hd);
+        let pos = cache.len;
+        let mut x = vec![0f32; h];
+        self.embed.row_f32(token as usize, &mut x);
+        let (mut xn, mut q, mut k, mut v) = (vec![0f32; h], vec![0f32; qd], vec![0f32; kvd], vec![0f32; kvd]);
+        let (mut att, mut o, mut g, mut u) = (vec![0f32; qd], vec![0f32; h], vec![0f32; c.ffn], vec![0f32; c.ffn]);
+        for (li, (l, t)) in self.layers.iter().zip(&self.sparse).enumerate() {
+            rmsnorm(&x, &l.attn_norm, c.eps, &mut xn);
+            let s = top_inputs(&xn, keep);
+            t.q.sparse_mv(pool, &xn, &s, &mut q);
+            t.k.sparse_mv(pool, &xn, &s, &mut k);
+            t.v.sparse_mv(pool, &xn, &s, &mut v);
+            for hh in 0..c.heads { self.norm_rope(&mut q[hh * hd..(hh + 1) * hd], &l.q_norm, pos); }
+            for hh in 0..c.kv_heads { self.norm_rope(&mut k[hh * hd..(hh + 1) * hd], &l.k_norm, pos); }
+            cache.k[li].extend_from_slice(&k);
+            cache.v[li].extend_from_slice(&v);
+            self.attention(pool, &q, &cache.k[li], &cache.v[li], 1, pos, &mut att);
+            t.o.sparse_mv(pool, &att, &top_inputs(&att, keep), &mut o);
+            for (xi, oi) in x.iter_mut().zip(&o) { *xi += oi; }
+            rmsnorm(&x, &l.ffn_norm, c.eps, &mut xn);
+            let s = top_inputs(&xn, keep);
+            t.gate.sparse_mv(pool, &xn, &s, &mut g);
+            t.up.sparse_mv(pool, &xn, &s, &mut u);
+            for (gi, ui) in g.iter_mut().zip(&u) { *gi = *gi / (1.0 + (-*gi).exp()) * ui; }
+            t.down.sparse_mv(pool, &g, &top_inputs(&g, keep), &mut o);
+            for (xi, oi) in x.iter_mut().zip(&o) { *xi += oi; }
+        }
+        cache.len += 1;
+        rmsnorm(&x.clone(), &self.norm, c.eps, &mut x);
+        let head = Mat { data: self.head.data, rows: vocab.min(c.vocab), cols: h };
+        let mut logits = vec![0f32; head.rows];
+        head.matmul(pool, &x, 1, &mut logits);
+        logits
     }
 
     pub fn new_cache(&self) -> Cache {

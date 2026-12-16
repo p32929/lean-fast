@@ -77,7 +77,7 @@ impl<'a> Server<'a> {
         let stream = req["stream"].as_bool().unwrap_or(false);
         let id = format!("chatcmpl-{}", now());
         let mut guesser = match self.draft {
-            Some(dm) => Guesser::Draft { model: dm, cache: dm.new_cache(), n: self.guess_n },
+            Some(dm) => Guesser::Draft { model: dm, cache: dm.new_cache(), n: self.guess_n, keep: 1.0, vocab: usize::MAX },
             None => Guesser::Ngram { n: self.guess_n, k: self.guess_n },
         };
 
