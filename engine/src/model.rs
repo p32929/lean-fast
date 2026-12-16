@@ -251,13 +251,13 @@ impl Cache {
 
 impl<'a> Model<'a> {
     pub fn load(st: &'a SafeTensors, config_json: &str) -> Model<'a> {
-        let c: serde_json::Value = serde_json::from_str(config_json).expect("config.json");
-        let g = |k: &str| c[k].as_u64().unwrap_or_else(|| panic!("config.json: {k}")) as usize;
+        let c = crate::json::Json::parse(config_json).expect("config.json");
+        let g = |k: &str| c.get(k).as_u64().unwrap_or_else(|| panic!("config.json: {k}")) as usize;
         let cfg = Config {
             hidden: g("hidden_size"), layers: g("num_hidden_layers"), heads: g("num_attention_heads"),
             kv_heads: g("num_key_value_heads"), head_dim: g("head_dim"), ffn: g("intermediate_size"),
-            vocab: g("vocab_size"), eps: c["rms_norm_eps"].as_f64().unwrap() as f32,
-            rope_theta: c["rope_theta"].as_f64().unwrap() as f32,
+            vocab: g("vocab_size"), eps: c.get("rms_norm_eps").as_f64().unwrap() as f32,
+            rope_theta: c.get("rope_theta").as_f64().unwrap() as f32,
         };
         let layers = (0..cfg.layers).map(|i| {
             let p = |s: &str| format!("model.layers.{i}.{s}");

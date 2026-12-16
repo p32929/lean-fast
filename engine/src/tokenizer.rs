@@ -27,20 +27,20 @@ fn bytes_to_unicode() -> [char; 256] {
 
 impl Tokenizer {
     pub fn load(tokenizer_json: &str) -> Tokenizer {
-        let j: serde_json::Value = serde_json::from_str(tokenizer_json).expect("tokenizer.json");
-        let mut vocab: HashMap<String, u32> = j["model"]["vocab"].as_object().unwrap().iter()
+        let j = crate::json::Json::parse(tokenizer_json).expect("tokenizer.json");
+        let mut vocab: HashMap<String, u32> = j.get("model").get("vocab").as_object().unwrap().iter()
             .map(|(k, v)| (k.clone(), v.as_u64().unwrap() as u32)).collect();
         let mut ranks = HashMap::new();
-        for (r, m) in j["model"]["merges"].as_array().unwrap().iter().enumerate() {
+        for (r, m) in j.get("model").get("merges").as_array().unwrap().iter().enumerate() {
             let (a, b) = match m {
-                serde_json::Value::String(s) => { let (a, b) = s.split_once(' ').unwrap(); (a.to_string(), b.to_string()) }
-                serde_json::Value::Array(p) => (p[0].as_str().unwrap().to_string(), p[1].as_str().unwrap().to_string()),
+                crate::json::Json::Str(s) => { let (a, b) = s.split_once(' ').unwrap(); (a.to_string(), b.to_string()) }
+                crate::json::Json::Arr(p) => (p[0].as_str().unwrap().to_string(), p[1].as_str().unwrap().to_string()),
                 _ => panic!("bad merge"),
             };
             ranks.insert((a, b), r);
         }
-        let mut added: Vec<(String, u32)> = j["added_tokens"].as_array().unwrap().iter()
-            .map(|t| (t["content"].as_str().unwrap().to_string(), t["id"].as_u64().unwrap() as u32)).collect();
+        let mut added: Vec<(String, u32)> = j.get("added_tokens").as_array().unwrap().iter()
+            .map(|t| (t.get("content").as_str().unwrap().to_string(), t.get("id").as_u64().unwrap() as u32)).collect();
         for (s, id) in &added { vocab.insert(s.clone(), *id); }
         added.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
         let n = vocab.values().max().unwrap() + 1;

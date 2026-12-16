@@ -1,3 +1,4 @@
+mod json;
 mod model;
 mod pool;
 mod safetensors;
@@ -125,10 +126,10 @@ fn main() {
             let mut dmodel = opt.get("draft").zip(dst.as_ref()).map(|(d, s)| Model::load(s, &read(d, "config.json")));
             if let Some(dm) = dmodel.as_mut() { dm.enable_sparse(); }
             // self-guessing: a second handle on the same file, made sparse (weights shared via the OS page cache)
-            let sst = SafeTensors::open_dir(dir);
-            let mut selfm = Model::load(&sst, &read(dir, "config.json"));
-            if opt.contains_key("self") { selfm.enable_sparse(); }
-            bench(&model, dmodel.as_ref(), opt.contains_key("self").then_some(&selfm), &pool, &tok, tokens, threads);
+            let sst = opt.contains_key("self").then(|| SafeTensors::open_dir(dir));
+            let mut selfm = sst.as_ref().map(|s| Model::load(s, &read(dir, "config.json")));
+            if let Some(m) = selfm.as_mut() { m.enable_sparse(); }
+            bench(&model, dmodel.as_ref(), selfm.as_ref(), &pool, &tok, tokens, threads);
         }
         Some("serve") => {
             let dst = opt.get("draft").map(|d| SafeTensors::open_dir(d));

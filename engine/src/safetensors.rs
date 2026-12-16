@@ -1,9 +1,8 @@
 //! safetensors reader: [8-byte header length][JSON header: name -> {dtype, shape, data_offsets}][raw data].
-//! The file is memory-mapped; weights are read in place (BF16 = top 16 bits of an f32).
+//! Files are read into memory once; weights are used in place (BF16 = top 16 bits of an f32).
 
-use memmap2::Mmap;
+use crate::json::Json;
 use std::collections::HashMap;
-use std::fs::File;
 
 pub struct Tensor<'a> {
     pub shape: Vec<usize>,
@@ -12,7 +11,7 @@ pub struct Tensor<'a> {
 
 /// All `*.safetensors` files of a model folder (big models are split into several files).
 pub struct SafeTensors {
-    maps: Vec<Mmap>,
+    maps: Vec<Vec<u8>>,
     // name -> (file index, dtype, shape, absolute start, absolute end)
     header: HashMap<String, (usize, String, Vec<usize>, usize, usize)>,
 }
@@ -26,15 +25,14 @@ impl SafeTensors {
         let mut maps = Vec::new();
         let mut header = HashMap::new();
         for (fi, path) in files.iter().enumerate() {
-            let file = File::open(path).unwrap();
-            let map = unsafe { Mmap::map(&file).expect("mmap") };
+            let map = std::fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
             let n = u64::from_le_bytes(map[..8].try_into().unwrap()) as usize;
-            let json: serde_json::Value = serde_json::from_slice(&map[8..8 + n]).expect("safetensors header");
+            let json = Json::parse(std::str::from_utf8(&map[8..8 + n]).unwrap()).expect("safetensors header");
             for (name, v) in json.as_object().unwrap() {
                 if name == "__metadata__" { continue; }
-                let dtype = v["dtype"].as_str().unwrap().to_string();
-                let shape = v["shape"].as_array().unwrap().iter().map(|d| d.as_u64().unwrap() as usize).collect();
-                let off = v["data_offsets"].as_array().unwrap();
+                let dtype = v.get("dtype").as_str().unwrap().to_string();
+                let shape = v.get("shape").as_array().unwrap().iter().map(|d| d.as_u64().unwrap() as usize).collect();
+                let off = v.get("data_offsets").as_array().unwrap();
                 let (s, e) = (off[0].as_u64().unwrap() as usize, off[1].as_u64().unwrap() as usize);
                 header.insert(name.clone(), (fi, dtype, shape, 8 + n + s, 8 + n + e));
             }
