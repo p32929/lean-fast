@@ -87,42 +87,98 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     finish(acc, ra.iter().zip(rb).map(|(x, y)| x * y))
 }
 
-/// Kernel experiments (lf mm): candidate per-chunk dot products for `ms` tokens against one converted
-/// weight chunk. Each returns the per-token sums; the caller checks they are bit-identical to m = 1.
+/// Kernel experiments (lf mm). Each computes out[r*m + t] = dot16(w[r], x[t]) for a block of weight rows
+/// and m tokens, where dot16 = 16 running lanes, added in a fixed tree order. Same per-(row, token)
+/// operations in every variant, so results must be bit-identical across variants and across m.
 pub mod kern {
-    use super::{finish, L};
+    const K: usize = 16;
 
-    /// current: one token at a time, `dot`
-    pub fn plain(w: &[f32], xs: &[&[f32]], out: &mut [f32]) {
-        for (o, x) in out.iter_mut().zip(xs) { *o = super::dot(w, x); }
+    #[inline(always)]
+    fn tree(mut a: [f32; K]) -> f32 {
+        let mut w = K;
+        while w > 1 { w /= 2; for i in 0..w { a[i] += a[i + w]; } }
+        a[0]
     }
 
-    /// FMA instruction where the CPU has it, otherwise identical to plain
-    pub fn fma(w: &[f32], xs: &[&[f32]], out: &mut [f32]) {
-        for (o, x) in out.iter_mut().zip(xs) {
-            let mut acc = [0f32; L];
-            for (a, b) in w.chunks_exact(L).zip(x.chunks_exact(L)) {
-                let (a, b): (&[f32; L], &[f32; L]) = (a.try_into().unwrap(), b.try_into().unwrap());
-                for i in 0..L {
-                    acc[i] = if cfg!(any(target_arch = "aarch64", target_feature = "fma")) { a[i].mul_add(b[i], acc[i]) } else { acc[i] + a[i] * b[i] };
+    /// reference: one (row, token) pair at a time
+    pub fn plain(w: &[&[f32]], xs: &[&[f32]], out: &mut [f32]) {
+        let m = xs.len();
+        for (r, wr) in w.iter().enumerate() {
+            for (t, x) in xs.iter().enumerate() {
+                let mut acc = [0f32; K];
+                for (a, b) in wr.chunks_exact(K).zip(x.chunks_exact(K)) {
+                    let (a, b): (&[f32; K], &[f32; K]) = (a.try_into().unwrap(), b.try_into().unwrap());
+                    for i in 0..K { acc[i] += a[i] * b[i]; }
+                }
+                out[r * m + t] = tree(acc);
+            }
+        }
+    }
+
+    /// tile of 4 rows x 1 token: each x vector loaded once, used for 4 rows
+    pub fn r4(w: &[&[f32]], xs: &[&[f32]], out: &mut [f32]) {
+        let m = xs.len();
+        let n = w[0].len();
+        let mut r = 0;
+        while r + 4 <= w.len() {
+            let (w0, w1, w2, w3) = (w[r], w[r + 1], w[r + 2], w[r + 3]);
+            for (t, x) in xs.iter().enumerate() {
+                let (mut a0, mut a1, mut a2, mut a3) = ([0f32; K], [0f32; K], [0f32; K], [0f32; K]);
+                let mut j = 0;
+                while j < n {
+                    let xv: &[f32; K] = x[j..j + K].try_into().unwrap();
+                    let (v0, v1, v2, v3): (&[f32; K], &[f32; K], &[f32; K], &[f32; K]) = (
+                        w0[j..j + K].try_into().unwrap(), w1[j..j + K].try_into().unwrap(),
+                        w2[j..j + K].try_into().unwrap(), w3[j..j + K].try_into().unwrap());
+                    for i in 0..K {
+                        a0[i] += v0[i] * xv[i]; a1[i] += v1[i] * xv[i];
+                        a2[i] += v2[i] * xv[i]; a3[i] += v3[i] * xv[i];
+                    }
+                    j += K;
+                }
+                out[r * m + t] = tree(a0); out[(r + 1) * m + t] = tree(a1);
+                out[(r + 2) * m + t] = tree(a2); out[(r + 3) * m + t] = tree(a3);
+            }
+            r += 4;
+        }
+        plain(&w[r..], xs, &mut out[r * m..]);
+    }
+
+    /// tile of 2 rows x 2 tokens: every loaded vector is used twice
+    pub fn r2t2(w: &[&[f32]], xs: &[&[f32]], out: &mut [f32]) {
+        let m = xs.len();
+        let n = w[0].len();
+        let mut r = 0;
+        while r + 2 <= w.len() {
+            let (w0, w1) = (w[r], w[r + 1]);
+            let mut t = 0;
+            while t + 2 <= m {
+                let (x0, x1) = (xs[t], xs[t + 1]);
+                let (mut a, mut b, mut c, mut d) = ([0f32; K], [0f32; K], [0f32; K], [0f32; K]);
+                let mut j = 0;
+                while j < n {
+                    let (v0, v1): (&[f32; K], &[f32; K]) = (w0[j..j + K].try_into().unwrap(), w1[j..j + K].try_into().unwrap());
+                    let (y0, y1): (&[f32; K], &[f32; K]) = (x0[j..j + K].try_into().unwrap(), x1[j..j + K].try_into().unwrap());
+                    for i in 0..K {
+                        a[i] += v0[i] * y0[i]; b[i] += v0[i] * y1[i];
+                        c[i] += v1[i] * y0[i]; d[i] += v1[i] * y1[i];
+                    }
+                    j += K;
+                }
+                out[r * m + t] = tree(a); out[r * m + t + 1] = tree(b);
+                out[(r + 1) * m + t] = tree(c); out[(r + 1) * m + t + 1] = tree(d);
+                t += 2;
+            }
+            if t < m {
+                for rr in 0..2 {
+                    let mut o = [0f32; 1];
+                    plain(&w[r + rr..r + rr + 1], &xs[t..t + 1], &mut o);
+                    out[(r + rr) * m + t] = o[0];
                 }
             }
-            *o = finish(acc, std::iter::empty());
+            r += 2;
         }
-    }
-
-    /// weights walked once per 8-wide group; every token updates its own lanes in the same order as plain
-    pub fn interleave(w: &[f32], xs: &[&[f32]], out: &mut [f32]) {
-        let m = xs.len();
-        let mut acc = vec![[0f32; L]; m];
-        for j in (0..w.len()).step_by(L) {
-            let a: &[f32; L] = w[j..j + L].try_into().unwrap();
-            for t in 0..m {
-                let b: &[f32; L] = xs[t][j..j + L].try_into().unwrap();
-                for i in 0..L { acc[t][i] += a[i] * b[i]; }
-            }
-        }
-        for t in 0..m { out[t] = finish(acc[t], std::iter::empty()); }
+        if r < w.len() { plain(&w[r..], xs, &mut out[r * m..]); }
     }
 }
 

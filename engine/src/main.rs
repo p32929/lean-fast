@@ -65,20 +65,22 @@ fn main() {
             let (rows, cols) = (3072usize, 1024usize);
             let w: Vec<f32> = (0..rows * cols).map(|i| ((i * 7919 % 1000) as f32 - 500.0) / 1e3).collect();
             let xs: Vec<Vec<f32>> = (0..8).map(|t| (0..cols).map(|i| (((i + t * 31) * 104729 % 997) as f32 - 498.0) / 1e3).collect()).collect();
-            let kernels: [(&str, fn(&[f32], &[&[f32]], &mut [f32])); 3] = [("plain", kern::plain), ("fma", kern::fma), ("interleave", kern::interleave)];
+            let kernels: [(&str, fn(&[&[f32]], &[&[f32]], &mut [f32])); 3] = [("plain", kern::plain), ("4 rows", kern::r4), ("2x2 tile", kern::r2t2)];
+            let mut ref1: Vec<f32> = Vec::new();
             for (name, f) in kernels {
                 let mut line = format!("{name:11}");
-                let (mut t1, mut ref1, mut exact) = (0.0, Vec::new(), true);
+                let (mut t1, mut exact) = (0.0, true);
                 for m in [1usize, 2, 3, 4, 8] {
                     let xr: Vec<&[f32]> = xs[..m].iter().map(|v| v.as_slice()).collect();
-                    let mut out = vec![0f32; m];
+                    let mut out = vec![0f32; 4 * m];
                     let run = |res: &mut Vec<f32>, out: &mut Vec<f32>| {
                         res.iter_mut().for_each(|v| *v = 0.0);
-                        for r in 0..rows {
+                        for r0 in (0..rows).step_by(4) {
                             for c0 in (0..cols).step_by(256) {
+                                let wr: Vec<&[f32]> = (r0..r0 + 4).map(|r| &w[r * cols + c0..r * cols + c0 + 256]).collect();
                                 let xc: Vec<&[f32]> = xr.iter().map(|x| &x[c0..c0 + 256]).collect();
-                                f(&w[r * cols + c0..r * cols + c0 + 256], &xc, out);
-                                for t in 0..m { res[t * rows + r] += out[t]; }
+                                f(&wr, &xc, out);
+                                for k in 0..4 { for t in 0..m { res[t * rows + r0 + k] += out[k * m + t]; } }
                             }
                         }
                     };
@@ -89,7 +91,7 @@ fn main() {
                         run(&mut res, &mut out);
                         best = best.min(t0.elapsed().as_secs_f64());
                     }
-                    if m == 1 { ref1 = res[..rows].to_vec(); }
+                    if ref1.is_empty() { ref1 = res[..rows].to_vec(); }   // plain, m = 1 is the reference for all
                     let same = res[..rows].iter().zip(&ref1).all(|(a, b)| a.to_bits() == b.to_bits());
                     if !same { exact = false; }
                     if m == 1 { t1 = best; }
