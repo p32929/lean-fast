@@ -35,22 +35,33 @@ impl<'a> Mat<'a> {
     }
 
     /// ys[i][r] = Σ_k W[r][k]·xs[i][k] for i < m, r in [r0, r1).
-    /// Per chunk of 256 weights: 8-lane products, lanes summed in a fixed order, chunk sums added in order.
-    /// A chunk is converted to f32 once and reused for every token (BF16 -> f32 is exact).
+    /// Per chunk of 256 weights: converted to f32 once, then used for every token; 4 rows at a time.
+    /// Every value is the same sequence of operations whatever m is and whichever block its row falls in.
     fn rows_range(&self, xs: &[f32], m: usize, ys: Out, ystride: usize, r0: usize, r1: usize) {
-        let mut w = [0f32; CHUNK];
-        let mut acc = vec![0f32; m];
-        for r in r0..r1 {
-            let row = self.row16(r);
+        let mut w = vec![0f32; 4 * CHUNK];
+        let mut acc = vec![0f32; 4 * m];
+        let mut r = r0;
+        while r < r1 {
+            let nr = (r1 - r).min(4);
             acc.iter_mut().for_each(|a| *a = 0.0);
             for c0 in (0..self.cols).step_by(CHUNK) {
                 let n = CHUNK.min(self.cols - c0);
-                for (wj, &h) in w[..n].iter_mut().zip(&row[c0..c0 + n]) { *wj = bf16(h); }
-                for (i, a) in acc.iter_mut().enumerate() {
-                    *a += dot(&w[..n], &xs[i * self.cols + c0..i * self.cols + c0 + n]);
+                for k in 0..nr {
+                    let row = self.row16(r + k);
+                    for (wj, &h) in w[k * CHUNK..k * CHUNK + n].iter_mut().zip(&row[c0..c0 + n]) { *wj = bf16(h); }
+                }
+                for i in 0..m {
+                    let x = &xs[i * self.cols + c0..i * self.cols + c0 + n];
+                    if nr == 4 {
+                        let d = dot4([&w[..n], &w[CHUNK..CHUNK + n], &w[2 * CHUNK..2 * CHUNK + n], &w[3 * CHUNK..3 * CHUNK + n]], x);
+                        for k in 0..4 { acc[i * 4 + k] += d[k]; }
+                    } else {
+                        for k in 0..nr { acc[i * 4 + k] += dot(&w[k * CHUNK..k * CHUNK + n], x); }
+                    }
                 }
             }
-            for (i, a) in acc.iter().enumerate() { unsafe { *ys.ptr().add(i * ystride + r) = *a; } }
+            for i in 0..m { for k in 0..nr { unsafe { *ys.ptr().add(i * ystride + r + k) = acc[i * 4 + k]; } } }
+            r += nr;
         }
     }
 
@@ -71,9 +82,15 @@ impl<'a> Mat<'a> {
     }
 }
 
-/// Lanes per dot product. 32 independent running sums keep every SIMD unit busy on any CPU (4-wide SSE/NEON,
-/// 8-wide AVX2); the lanes are then added in one fixed tree order. Same inputs -> same bits, always.
-const L: usize = 32;
+/// Lanes per dot product: 16 independent running sums, then summed in one fixed tree order.
+/// Same inputs -> same bits, always.
+const L: usize = 16;
+
+/// a·b + c. Uses the CPU's fused multiply-add where it has one (compile-time choice, no CPU-specific code).
+#[inline(always)]
+fn madd(a: f32, b: f32, c: f32) -> f32 {
+    if cfg!(any(target_arch = "aarch64", target_feature = "fma")) { a.mul_add(b, c) } else { a * b + c }
+}
 
 #[inline(always)]
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
@@ -82,9 +99,25 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     let (ra, rb) = (ca.remainder(), cb.remainder());
     for (x, y) in ca.zip(cb) {
         let (x, y): (&[f32; L], &[f32; L]) = (x.try_into().unwrap(), y.try_into().unwrap());
-        for i in 0..L { acc[i] += x[i] * y[i]; }
+        for i in 0..L { acc[i] = madd(x[i], y[i], acc[i]); }
     }
     finish(acc, ra.iter().zip(rb).map(|(x, y)| x * y))
+}
+
+/// dot(w[r], x) for 4 weight rows at once: x is loaded once and used 4 times. Each row's operations are
+/// exactly those of `dot`, so the 4 results are bit-identical to 4 separate `dot` calls.
+#[inline(always)]
+fn dot4(w: [&[f32]; 4], x: &[f32]) -> [f32; 4] {
+    let mut acc = [[0f32; L]; 4];
+    let n = x.len() / L * L;
+    for j in (0..n).step_by(L) {
+        let xv: &[f32; L] = x[j..j + L].try_into().unwrap();
+        for r in 0..4 {
+            let wv: &[f32; L] = w[r][j..j + L].try_into().unwrap();
+            for i in 0..L { acc[r][i] = madd(wv[i], xv[i], acc[r][i]); }
+        }
+    }
+    std::array::from_fn(|r| finish(acc[r], w[r][n..].iter().zip(&x[n..]).map(|(a, b)| a * b)))
 }
 
 /// Pairwise tree sum of the lanes (fixed order), then the leftover tail in order.
