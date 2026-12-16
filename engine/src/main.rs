@@ -16,6 +16,7 @@ use tokenizer::Tokenizer;
 
 const USAGE: &str = "lf generate --model DIR --prompt TEXT [--tokens N] [--think]
 lf check    --model DIR                      (batch == one-at-a-time, bit for bit)
+lf cost     --model DIR                      (time to check k tokens in one pass vs 1)
 lf bench    --model DIR [--draft DIR] [--tokens N]
 lf serve    --model DIR [--draft DIR] [--guess N] [--addr 0.0.0.0:8080]   (OpenAI-compatible API)
 common:     --threads N";
@@ -58,6 +59,26 @@ fn main() {
             eprintln!("\n[{n} tokens, {:.2} tok/s, {threads} threads]", n as f64 / t0.elapsed().as_secs_f64());
         }
         Some("check") => check(&model, &pool, &tok),
+        Some("cost") => {
+            // time of one pass over k tokens (after a 200-token context), relative to k = 1
+            let ctx: Vec<u32> = tok.encode(&"The quick brown fox jumps over the lazy dog. ".repeat(20));
+            let mut cache = model.new_cache();
+            model.forward(&pool, &mut cache, &ctx, &[]);
+            let base = cache.len;
+            let mut t1 = 0.0;
+            for k in [1, 2, 3, 4, 6, 8] {
+                let want: Vec<usize> = (0..k).collect();
+                let mut best = f64::MAX;
+                for _ in 0..5 {
+                    let t0 = Instant::now();
+                    model.forward(&pool, &mut cache, &ctx[..k], &want);
+                    best = best.min(t0.elapsed().as_secs_f64());
+                    cache.truncate(base);
+                }
+                if k == 1 { t1 = best; }
+                println!("check {k} tokens in one pass: {:7.1} ms  ({:.2}x the cost of 1)", best * 1e3, best / t1);
+            }
+        }
         Some("bench") => {
             let dst = opt.get("draft").map(|d| SafeTensors::open_dir(d));
             let dmodel = opt.get("draft").zip(dst.as_ref()).map(|(d, s)| Model::load(s, &read(d, "config.json")));
