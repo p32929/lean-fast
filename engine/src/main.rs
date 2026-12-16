@@ -18,7 +18,7 @@ use tokenizer::Tokenizer;
 const USAGE: &str = "lf generate --model DIR --prompt TEXT [--tokens N] [--think]
 lf check    --model DIR                      (batch == one-at-a-time, bit for bit)
 lf cost     --model DIR                      (time to check k tokens in one pass vs 1)
-lf bench    --model DIR [--draft DIR] [--self] [--tokens N]   (--self: the model guesses for itself, sparsely)
+lf bench    --model DIR [--draft DIR] [--tokens N]
 lf serve    --model DIR [--draft DIR] [--guess N] [--addr 0.0.0.0:8080]   (OpenAI-compatible API)
 common:     --threads N";
 
@@ -42,16 +42,18 @@ fn main() {
     let threads: usize = get("threads", &std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).to_string()).parse().unwrap();
     let pool = Pool::new(threads);
     let Some(dir) = opt.get("model") else { eprintln!("{USAGE}"); std::process::exit(1) };
-    let st = SafeTensors::open_dir(dir);
-    let model = Model::load(&st, &read(dir, "config.json"));
+    let mut model = Model::load(&SafeTensors::open_dir(dir), &read(dir, "config.json"));   // file bytes freed after packing
+    model.enable_sketch();
     let tok = Tokenizer::load(&read(dir, "tokenizer.json"));
+    let draft = opt.get("draft").map(|d| Model::load(&SafeTensors::open_dir(d), &read(d, "config.json")));
+    eprintln!("loaded: {:.0}% of weight blocks packed to 12 bits", 100.0 * model.packed_fraction());
     let tokens: usize = get("tokens", "200").parse().unwrap();
     match args.get(1).map(|s| s.as_str()) {
         Some("generate") => {
             let ids = tok.encode(&chat(&get("prompt", "Hello!"), opt.contains_key("think")));
             let t0 = Instant::now();
             let mut n = 0;
-            generate(&model, &pool, &ids, tokens, &mut Guesser::None, &tok.eos, |t| {
+            generate(&model, &pool, &ids, tokens, &mut Guesser::None, true, &tok.eos, |t| {
                 n += 1;
                 print!("{}", tok.decode(&[t]));
                 std::io::stdout().flush().ok();
@@ -121,21 +123,10 @@ fn main() {
                 println!("check {k} tokens in one pass: {:7.1} ms  ({:.2}x the cost of 1)", best * 1e3, best / t1);
             }
         }
-        Some("bench") => {
-            let dst = opt.get("draft").map(|d| SafeTensors::open_dir(d));
-            let mut dmodel = opt.get("draft").zip(dst.as_ref()).map(|(d, s)| Model::load(s, &read(d, "config.json")));
-            if let Some(dm) = dmodel.as_mut() { dm.enable_sparse(); }
-            // self-guessing: a second handle on the same file, made sparse (weights shared via the OS page cache)
-            let sst = opt.contains_key("self").then(|| SafeTensors::open_dir(dir));
-            let mut selfm = sst.as_ref().map(|s| Model::load(s, &read(dir, "config.json")));
-            if let Some(m) = selfm.as_mut() { m.enable_sparse(); }
-            bench(&model, dmodel.as_ref(), selfm.as_ref(), &pool, &tok, tokens, threads);
-        }
+        Some("bench") => bench(&model, draft.as_ref(), &pool, &tok, tokens, threads),
         Some("serve") => {
-            let dst = opt.get("draft").map(|d| SafeTensors::open_dir(d));
-            let dmodel = opt.get("draft").zip(dst.as_ref()).map(|(d, s)| Model::load(s, &read(d, "config.json")));
             let name = std::path::Path::new(dir).file_name().unwrap().to_string_lossy().to_string();
-            server::Server { model: &model, draft: dmodel.as_ref(), pool: &pool, tok: &tok, name,
+            server::Server { model: &model, draft: draft.as_ref(), pool: &pool, tok: &tok, name,
                              guess_n: get("guess", "4").parse().unwrap() }.run(&get("addr", "127.0.0.1:8080"));
         }
         _ => eprintln!("{USAGE}"),
@@ -179,39 +170,59 @@ fn check(model: &Model, pool: &Pool, tok: &Tokenizer) {
             bad += diff;
         }
     }
+    // tree check: root + [true next, fake] + true path continuing; the true-path nodes must give the same
+    // choices as one-at-a-time decoding, with and without certified scoring, and the kept cache must be right
+    for off in [0, 21] {
+        cache.truncate(cache.len.min(base + off));
+        while cache.len < base + off { let t = seq[cache.len]; model.forward(pool, &mut cache, &[t], &[]); }
+        let t = &seq[base + off..base + off + 4];
+        let fake = (t[1] + 1) % v as u32;
+        let tokens = [t[0], t[1], fake, t[2], t[3]];
+        let parents = [None, Some(0), Some(0), Some(1), Some(3)];
+        for certified in [false, true] {
+            let c = model.choices(pool, &mut cache, &tokens, &parents, &[0, 1, 3, 4], certified);
+            let want: Vec<u32> = (0..4).map(|j| argmax(&single[off + j])).collect();
+            let ok = c == want;
+            println!("offset {off:2} tree (certified={certified}): {}", if ok { "same choices as one-at-a-time" } else { "DIFFERENT" });
+            bad += !ok as usize;
+            if certified {
+                cache.keep_path(base + off, &[0, 1, 3, 4]);
+                let l = model.forward(pool, &mut cache, &[seq[base + off + 4]], &[0]);
+                let same = l.iter().zip(&single[off + 4]).all(|(a, b)| a.to_bits() == b.to_bits());
+                println!("offset {off:2} after keeping the path: {}", if same { "bit-identical" } else { "DIFFERENT" });
+                bad += !same as usize;
+            } else {
+                cache.truncate(base + off);
+            }
+        }
+    }
     println!("RESULT: {}", if bad == 0 { "batch-invariant (lossless guess-and-check is exact)" } else { "NOT batch-invariant" });
     println!("text: {}", tok.decode(&seq[prompt.len()..]));
 }
 
-fn bench<'a>(model: &Model, draft: Option<&'a Model<'a>>, selfm: Option<&'a Model<'a>>, pool: &Pool, tok: &Tokenizer, tokens: usize, threads: usize) {
+fn bench<'a>(model: &Model, draft: Option<&'a Model>, pool: &Pool, tok: &Tokenizer, tokens: usize, threads: usize) {
     let prompts: Vec<_> = PROMPTS.iter().map(|(n, p)| (*n, tok.encode(&chat(p, false)))).collect();
-    let mut configs: Vec<(String, Box<dyn Fn() -> Guesser<'a> + 'a>)> = vec![
-        ("normal".into(), Box::new(|| Guesser::None)),
-        ("ngram <=2".into(), Box::new(|| Guesser::Ngram { n: 2, k: 2 })),
-        ("ngram <=3".into(), Box::new(|| Guesser::Ngram { n: 3, k: 3 })),
-        ("ngram <=4".into(), Box::new(|| Guesser::Ngram { n: 4, k: 4 })),
+    // (name, certified scoring, guesser)
+    let mut configs: Vec<(String, bool, Box<dyn Fn() -> Guesser<'a> + 'a>)> = vec![
+        ("normal".into(), false, Box::new(|| Guesser::None)),
+        ("certified scoring".into(), true, Box::new(|| Guesser::None)),
+        ("+ ngram 1 branch".into(), true, Box::new(|| Guesser::Ngram { n: 4, k: 4, branches: 1 })),
+        ("+ ngram tree 3".into(), true, Box::new(|| Guesser::Ngram { n: 4, k: 4, branches: 3 })),
     ];
     if let Some(dm) = draft {
-        for n in [2, 3, 4] {
-            configs.push((format!("draft n={n}"), Box::new(move || Guesser::Draft { model: dm, cache: dm.new_cache(), n, keep: 1.0, vocab: usize::MAX })));
-        }
-        for (keep, n) in [(0.5, 3), (0.3, 3)] {
-            configs.push((format!("draft sparse {keep} n={n}"), Box::new(move || Guesser::Draft { model: dm, cache: dm.new_cache(), n, keep, vocab: 32768 })));
-        }
-    }
-    if let Some(sm) = selfm {
-        for (keep, n) in [(0.5, 2), (0.5, 3), (0.3, 3), (0.2, 3)] {
-            configs.push((format!("self sparse {keep} n={n}"), Box::new(move || Guesser::Draft { model: sm, cache: sm.new_cache(), n, keep, vocab: 32768 })));
+        for n in [2, 3] {
+            configs.push((format!("+ draft n={n}"), true, Box::new(move || Guesser::Draft { model: dm, cache: dm.new_cache(), n, ngram: 0 })));
+            configs.push((format!("+ draft n={n} + ngram 2"), true, Box::new(move || Guesser::Draft { model: dm, cache: dm.new_cache(), n, ngram: 2 })));
         }
     }
     println!("# {threads} threads, {tokens} tokens per prompt");
     let mut base: Vec<(Vec<u32>, f64)> = Vec::new();
-    for (name, make) in &configs {
+    for (name, certified, make) in &configs {
         let mut res = Vec::new();
         let (mut steps, mut drafted, mut acc) = (0, 0, 0);
         for (_, ids) in &prompts {
             let t0 = Instant::now();
-            let (out, s) = generate(model, pool, ids, tokens, &mut make(), &tok.eos, |_| true);
+            let (out, s) = generate(model, pool, ids, tokens, &mut make(), *certified, &tok.eos, |_| true);
             res.push((out.clone(), out.len() as f64 / t0.elapsed().as_secs_f64()));
             steps += s.steps; drafted += s.drafted; acc += s.accepted;
         }
@@ -220,7 +231,7 @@ fn bench<'a>(model: &Model, draft: Option<&'a Model<'a>>, selfm: Option<&'a Mode
         let total = |r: &[(Vec<u32>, f64)]| r.iter().map(|x| x.0.len() as f64).sum::<f64>() / r.iter().map(|x| x.0.len() as f64 / x.1).sum::<f64>();
         let (t, bt) = (total(&res), total(&base));
         let per: Vec<String> = prompts.iter().zip(res.iter().zip(&base)).map(|((n, _), (r, b))| format!("{n}: {:.2}x", r.1 / b.1)).collect();
-        println!("{name:20} identical={same:<5} {t:6.2} tok/s ({:.2}x)  {}  | guesses right {acc}/{drafted}, {steps} steps",
+        println!("{name:24} identical={same:<5} {t:6.2} tok/s ({:.2}x)  {}  | guesses right {acc}/{drafted}, {steps} steps",
                  t / bt, per.join("  "));
     }
 }

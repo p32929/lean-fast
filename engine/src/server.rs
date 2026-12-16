@@ -15,8 +15,8 @@ use std::net::{TcpListener, TcpStream};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub struct Server<'a> {
-    pub model: &'a Model<'a>,
-    pub draft: Option<&'a Model<'a>>,
+    pub model: &'a Model,
+    pub draft: Option<&'a Model>,
     pub pool: &'a Pool,
     pub tok: &'a Tokenizer,
     pub name: String,
@@ -78,8 +78,8 @@ impl<'a> Server<'a> {
         let id = format!("chatcmpl-{}", now());
         let name = quote(&self.name);
         let mut guesser = match self.draft {
-            Some(dm) => Guesser::Draft { model: dm, cache: dm.new_cache(), n: self.guess_n, keep: 1.0, vocab: usize::MAX },
-            None => Guesser::Ngram { n: self.guess_n, k: self.guess_n },
+            Some(dm) => Guesser::Draft { model: dm, cache: dm.new_cache(), n: self.guess_n, ngram: 2 },
+            None => Guesser::Ngram { n: self.guess_n, k: self.guess_n, branches: 3 },
         };
 
         if stream {
@@ -87,7 +87,7 @@ impl<'a> Server<'a> {
             let mut out: Vec<u32> = Vec::new();
             let mut sent = 0;   // bytes of decoded text already sent
             let mut alive = true;
-            let (toks, _) = generate(self.model, self.pool, &ids, max, &mut guesser, &self.tok.eos, |t| {
+            let (toks, _) = generate(self.model, self.pool, &ids, max, &mut guesser, true, &self.tok.eos, |t| {
                 if self.tok.eos.contains(&t) { return true; }
                 out.push(t);
                 let text = self.tok.decode(&out);
@@ -105,7 +105,7 @@ impl<'a> Server<'a> {
             return Ok(());
         }
 
-        let (toks, _) = generate(self.model, self.pool, &ids, max, &mut guesser, &self.tok.eos, |_| true);
+        let (toks, _) = generate(self.model, self.pool, &ids, max, &mut guesser, true, &self.tok.eos, |_| true);
         let ended = toks.last().is_some_and(|t| self.tok.eos.contains(t));
         let text_ids = if ended { &toks[..toks.len() - 1] } else { &toks[..] };
         respond(s, 200, &format!(
