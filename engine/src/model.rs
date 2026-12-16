@@ -58,7 +58,8 @@ impl<'a> Mat<'a> {
                     for (wj, &h) in w[k * CHUNK..k * CHUNK + n].iter_mut().zip(&row[c0..c0 + n]) { *wj = bf16(h); }
                 }
                 let wr: [&[f32]; 2] = [&w[..n], &w[CHUNK..CHUNK + n]];
-                kern::r2t2(&wr[..nr], &xcs[ci], &mut part[..nr * m]);
+                // same per-(row, token) operations either way (checked bit-for-bit by `lf mm` and `lf check`)
+                if m == 1 { kern::plain(&wr[..nr], &xcs[ci], &mut part[..nr]); } else { kern::r2t2(&wr[..nr], &xcs[ci], &mut part[..nr * m]); }
                 for (a, p) in acc.iter_mut().zip(&part[..nr * m]) { *a += p; }
             }
             for k in 0..nr { for i in 0..m { unsafe { *ys.ptr().add(i * ystride + r + k) = acc[k * m + i]; } } }
