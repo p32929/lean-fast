@@ -1,0 +1,126 @@
+//! Minimal OpenAI-compatible HTTP server (std::net only).
+//!   GET  /v1/models
+//!   POST /v1/chat/completions   {"messages": [...], "max_tokens": N, "stream": bool,
+//!                                "chat_template_kwargs": {"enable_thinking": bool}}
+//! Decoding is greedy (temperature is ignored) and uses lossless guess-and-check, so every answer is
+//! exactly what normal one-token-at-a-time decoding would produce.
+
+use crate::model::Model;
+use crate::pool::Pool;
+use crate::spec::{generate, Guesser};
+use crate::tokenizer::Tokenizer;
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub struct Server<'a> {
+    pub model: &'a Model<'a>,
+    pub draft: Option<&'a Model<'a>>,
+    pub pool: &'a Pool,
+    pub tok: &'a Tokenizer,
+    pub name: String,
+    pub guess_n: usize,
+}
+
+impl<'a> Server<'a> {
+    pub fn run(&self, addr: &str) {
+        let listener = TcpListener::bind(addr).unwrap_or_else(|e| panic!("bind {addr}: {e}"));
+        eprintln!("listening on http://{addr}  (model {}, guesser {})", self.name,
+                  if self.draft.is_some() { "draft model" } else { "n-gram" });
+        for stream in listener.incoming().flatten() {
+            if let Err(e) = self.handle(stream) { eprintln!("request error: {e}"); }
+        }
+    }
+
+    fn handle(&self, mut s: TcpStream) -> std::io::Result<()> {
+        let mut r = BufReader::new(s.try_clone()?);
+        let mut line = String::new();
+        r.read_line(&mut line)?;
+        let mut parts = line.split_whitespace();
+        let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+        let mut len = 0;
+        loop {
+            let mut h = String::new();
+            if r.read_line(&mut h)? == 0 || h == "\r\n" || h == "\n" { break; }
+            if let Some((k, v)) = h.split_once(':') {
+                if k.eq_ignore_ascii_case("content-length") { len = v.trim().parse().unwrap_or(0); }
+            }
+        }
+        let mut body = vec![0u8; len];
+        r.read_exact(&mut body)?;
+        match (method, path) {
+            ("GET", "/v1/models") => respond(&mut s, 200, &json!({"object": "list",
+                "data": [{"id": self.name, "object": "model", "owned_by": "lean-fast"}]})),
+            ("POST", "/v1/chat/completions") => match serde_json::from_slice::<Value>(&body) {
+                Ok(req) => self.chat(&mut s, &req),
+                Err(e) => respond(&mut s, 400, &json!({"error": {"message": format!("bad json: {e}")}})),
+            },
+            _ => respond(&mut s, 404, &json!({"error": {"message": "not found"}})),
+        }
+    }
+
+    fn chat(&self, s: &mut TcpStream, req: &Value) -> std::io::Result<()> {
+        let mut prompt = String::new();
+        for m in req["messages"].as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
+            let content = match &m["content"] {
+                Value::String(t) => t.clone(),
+                Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join(""),
+                _ => String::new(),
+            };
+            prompt += &format!("<|im_start|>{}\n{}<|im_end|>\n", m["role"].as_str().unwrap_or("user"), content);
+        }
+        prompt += "<|im_start|>assistant\n";
+        if req["chat_template_kwargs"]["enable_thinking"] == json!(false) { prompt += "<think>\n\n</think>\n\n"; }
+        let ids = self.tok.encode(&prompt);
+        let max = req["max_tokens"].as_u64().or(req["max_completion_tokens"].as_u64()).unwrap_or(1024) as usize;
+        let stream = req["stream"].as_bool().unwrap_or(false);
+        let id = format!("chatcmpl-{}", now());
+        let mut guesser = match self.draft {
+            Some(dm) => Guesser::Draft { model: dm, cache: dm.new_cache(), n: self.guess_n },
+            None => Guesser::Ngram { n: self.guess_n },
+        };
+
+        if stream {
+            write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")?;
+            let mut out: Vec<u32> = Vec::new();
+            let mut sent = 0;   // bytes of decoded text already sent
+            let mut alive = true;
+            let (toks, _) = generate(self.model, self.pool, &ids, max, &mut guesser, &self.tok.eos, |t| {
+                if self.tok.eos.contains(&t) { return true; }
+                out.push(t);
+                let text = self.tok.decode(&out);
+                if text.ends_with('\u{FFFD}') { return true; }   // wait for the rest of a multi-byte character
+                let delta = &text[sent..];
+                sent = text.len();
+                let chunk = json!({"id": id, "object": "chat.completion.chunk", "created": now(), "model": self.name,
+                    "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": null}]});
+                alive = write!(s, "data: {chunk}\n\n").and_then(|_| s.flush()).is_ok();
+                alive
+            });
+            let finish = if toks.last().is_some_and(|t| self.tok.eos.contains(t)) { "stop" } else { "length" };
+            let end = json!({"id": id, "object": "chat.completion.chunk", "created": now(), "model": self.name,
+                "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]});
+            if alive { write!(s, "data: {end}\n\ndata: [DONE]\n\n")?; }
+            return Ok(());
+        }
+
+        let (toks, _) = generate(self.model, self.pool, &ids, max, &mut guesser, &self.tok.eos, |_| true);
+        let ended = toks.last().is_some_and(|t| self.tok.eos.contains(t));
+        let text_ids = if ended { &toks[..toks.len() - 1] } else { &toks[..] };
+        respond(s, 200, &json!({
+            "id": id, "object": "chat.completion", "created": now(), "model": self.name,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": self.tok.decode(text_ids)},
+                         "finish_reason": if ended { "stop" } else { "length" }}],
+            "usage": {"prompt_tokens": ids.len(), "completion_tokens": toks.len(), "total_tokens": ids.len() + toks.len()}
+        }))
+    }
+}
+
+fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
+
+fn respond(s: &mut TcpStream, code: u16, body: &Value) -> std::io::Result<()> {
+    let b = body.to_string();
+    let status = match code { 200 => "OK", 400 => "Bad Request", _ => "Not Found" };
+    write!(s, "HTTP/1.1 {code} {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len())
+}

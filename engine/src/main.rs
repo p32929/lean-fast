@@ -1,0 +1,149 @@
+mod model;
+mod pool;
+mod safetensors;
+mod server;
+mod spec;
+mod tokenizer;
+
+use model::{argmax, Model};
+use pool::Pool;
+use safetensors::SafeTensors;
+use spec::{generate, Guesser};
+use std::collections::HashMap;
+use std::io::Write;
+use std::time::Instant;
+use tokenizer::Tokenizer;
+
+const USAGE: &str = "lf generate --model DIR --prompt TEXT [--tokens N] [--think]
+lf check    --model DIR                      (batch == one-at-a-time, bit for bit)
+lf bench    --model DIR [--draft DIR] [--tokens N]
+lf serve    --model DIR [--draft DIR] [--guess N] [--addr 0.0.0.0:8080]   (OpenAI-compatible API)
+common:     --threads N";
+
+const PROMPTS: [(&str, &str); 4] = [
+    ("code edit", "Add type hints and a docstring to this function. Return the full code.\n\ndef merge_sorted(a, b):\n    i = j = 0\n    out = []\n    while i < len(a) and j < len(b):\n        if a[i] <= b[j]:\n            out.append(a[i]); i += 1\n        else:\n            out.append(b[j]); j += 1\n    return out + a[i:] + b[j:]"),
+    ("rewrite", "Rewrite this paragraph in simpler words, keeping all facts:\n\nThe mitochondrion is an organelle found in most eukaryotic cells. It generates most of the chemical energy needed to power the cell's biochemical reactions, stored in adenosine triphosphate (ATP). Mitochondria have their own DNA and are thought to descend from bacteria that were engulfed by an ancestor of eukaryotic cells about two billion years ago."),
+    ("free text", "Explain how a refrigerator works."),
+    ("maths", "What is 17 * 23? Show your steps."),
+];
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut opt = HashMap::new();
+    let mut i = 2;
+    while i < args.len() {
+        let k = args[i].trim_start_matches("--").to_string();
+        if i + 1 < args.len() && !args[i + 1].starts_with("--") { opt.insert(k, args[i + 1].clone()); i += 2; }
+        else { opt.insert(k, String::new()); i += 1; }
+    }
+    let get = |k: &str, d: &str| opt.get(k).cloned().unwrap_or_else(|| d.to_string());
+    let threads: usize = get("threads", &std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).to_string()).parse().unwrap();
+    let pool = Pool::new(threads);
+    let Some(dir) = opt.get("model") else { eprintln!("{USAGE}"); std::process::exit(1) };
+    let st = SafeTensors::open_dir(dir);
+    let model = Model::load(&st, &read(dir, "config.json"));
+    let tok = Tokenizer::load(&read(dir, "tokenizer.json"));
+    let tokens: usize = get("tokens", "200").parse().unwrap();
+    match args.get(1).map(|s| s.as_str()) {
+        Some("generate") => {
+            let ids = tok.encode(&chat(&get("prompt", "Hello!"), opt.contains_key("think")));
+            let t0 = Instant::now();
+            let mut n = 0;
+            generate(&model, &pool, &ids, tokens, &mut Guesser::None, &tok.eos, |t| {
+                n += 1;
+                print!("{}", tok.decode(&[t]));
+                std::io::stdout().flush().ok();
+                true
+            });
+            eprintln!("\n[{n} tokens, {:.2} tok/s, {threads} threads]", n as f64 / t0.elapsed().as_secs_f64());
+        }
+        Some("check") => check(&model, &pool, &tok),
+        Some("bench") => {
+            let dst = opt.get("draft").map(|d| SafeTensors::open_dir(d));
+            let dmodel = opt.get("draft").zip(dst.as_ref()).map(|(d, s)| Model::load(s, &read(d, "config.json")));
+            bench(&model, dmodel.as_ref(), &pool, &tok, tokens, threads);
+        }
+        Some("serve") => {
+            let dst = opt.get("draft").map(|d| SafeTensors::open_dir(d));
+            let dmodel = opt.get("draft").zip(dst.as_ref()).map(|(d, s)| Model::load(s, &read(d, "config.json")));
+            let name = std::path::Path::new(dir).file_name().unwrap().to_string_lossy().to_string();
+            server::Server { model: &model, draft: dmodel.as_ref(), pool: &pool, tok: &tok, name,
+                             guess_n: get("guess", "4").parse().unwrap() }.run(&get("addr", "127.0.0.1:8080"));
+        }
+        _ => eprintln!("{USAGE}"),
+    }
+}
+
+fn read(dir: &str, f: &str) -> String {
+    std::fs::read_to_string(format!("{dir}/{f}")).unwrap_or_else(|e| panic!("{dir}/{f}: {e}"))
+}
+
+/// Qwen chat format. Without --think the model is told to skip its hidden reasoning.
+fn chat(msg: &str, think: bool) -> String {
+    format!("<|im_start|>user\n{msg}<|im_end|>\n<|im_start|>assistant\n{}", if think { "" } else { "<think>\n\n</think>\n\n" })
+}
+
+/// Batch-invariance check: decode 48 tokens one at a time, then re-run chunks of K tokens in one pass and
+/// compare every score bit for bit.
+fn check(model: &Model, pool: &Pool, tok: &Tokenizer) {
+    let prompt = tok.encode(&chat("Explain in detail how a refrigerator works.", false));
+    let v = model.cfg.vocab;
+    let mut cache = model.new_cache();
+    model.forward(pool, &mut cache, &prompt[..prompt.len() - 1], &[]);
+    let mut seq = prompt.clone();
+    let mut single = Vec::new();
+    for _ in 0..48 {
+        let l = model.forward(pool, &mut cache, &[*seq.last().unwrap()], &[0]);
+        seq.push(argmax(&l));
+        single.push(l);
+    }
+    let base = prompt.len() - 1;
+    let mut bad = 0;
+    for off in [0, 17, 40] {
+        for k in [2, 4, 8] {
+            cache.truncate(cache.len.min(base + off));
+            while cache.len < base + off { let t = seq[cache.len]; model.forward(pool, &mut cache, &[t], &[]); }   // one at a time
+            let chunk = &seq[base + off..base + off + k];
+            let want: Vec<usize> = (0..k).collect();
+            let l = model.forward(pool, &mut cache, chunk, &want);
+            let diff = (0..k).map(|j| (0..v).filter(|&x| l[j * v + x].to_bits() != single[off + j][x].to_bits()).count()).sum::<usize>();
+            println!("offset {off:2} batch {k}: {}", if diff == 0 { "bit-identical".to_string() } else { format!("DIFFERENT ({diff} values)") });
+            bad += diff;
+        }
+    }
+    println!("RESULT: {}", if bad == 0 { "batch-invariant (lossless guess-and-check is exact)" } else { "NOT batch-invariant" });
+    println!("text: {}", tok.decode(&seq[prompt.len()..]));
+}
+
+fn bench<'a>(model: &Model, draft: Option<&'a Model<'a>>, pool: &Pool, tok: &Tokenizer, tokens: usize, threads: usize) {
+    let prompts: Vec<_> = PROMPTS.iter().map(|(n, p)| (*n, tok.encode(&chat(p, false)))).collect();
+    let mut configs: Vec<(String, Box<dyn Fn() -> Guesser<'a> + 'a>)> = vec![
+        ("normal".into(), Box::new(|| Guesser::None)),
+        ("ngram n=4".into(), Box::new(|| Guesser::Ngram { n: 4 })),
+        ("ngram n=8".into(), Box::new(|| Guesser::Ngram { n: 8 })),
+    ];
+    if let Some(dm) = draft {
+        for n in [1, 2, 3, 4] {
+            configs.push((format!("draft n={n}"), Box::new(move || Guesser::Draft { model: dm, cache: dm.new_cache(), n })));
+        }
+    }
+    println!("# {threads} threads, {tokens} tokens per prompt");
+    let mut base: Vec<(Vec<u32>, f64)> = Vec::new();
+    for (name, make) in &configs {
+        let mut res = Vec::new();
+        let (mut steps, mut drafted, mut acc) = (0, 0, 0);
+        for (_, ids) in &prompts {
+            let t0 = Instant::now();
+            let (out, s) = generate(model, pool, ids, tokens, &mut make(), &tok.eos, |_| true);
+            res.push((out.clone(), out.len() as f64 / t0.elapsed().as_secs_f64()));
+            steps += s.steps; drafted += s.drafted; acc += s.accepted;
+        }
+        if base.is_empty() { base = res.clone(); }
+        let same = res.iter().zip(&base).all(|(a, b)| a.0 == b.0);
+        let total = |r: &[(Vec<u32>, f64)]| r.iter().map(|x| x.0.len() as f64).sum::<f64>() / r.iter().map(|x| x.0.len() as f64 / x.1).sum::<f64>();
+        let (t, bt) = (total(&res), total(&base));
+        let per: Vec<String> = prompts.iter().zip(res.iter().zip(&base)).map(|((n, _), (r, b))| format!("{n}: {:.2}x", r.1 / b.1)).collect();
+        println!("{name:12} identical={same:<5} {t:6.2} tok/s ({:.2}x)  {}  | guesses right {acc}/{drafted}, {steps} steps",
+                 t / bt, per.join("  "));
+    }
+}
