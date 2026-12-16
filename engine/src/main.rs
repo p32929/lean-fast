@@ -59,6 +59,45 @@ fn main() {
             eprintln!("\n[{n} tokens, {:.2} tok/s, {threads} threads]", n as f64 / t0.elapsed().as_secs_f64());
         }
         Some("check") => check(&model, &pool, &tok),
+        Some("mm") => {
+            // kernel micro-benchmark on synthetic data shaped like one 3072x1024 matrix, single thread
+            use model::kern;
+            let (rows, cols) = (3072usize, 1024usize);
+            let w: Vec<f32> = (0..rows * cols).map(|i| ((i * 7919 % 1000) as f32 - 500.0) / 1e3).collect();
+            let xs: Vec<Vec<f32>> = (0..8).map(|t| (0..cols).map(|i| (((i + t * 31) * 104729 % 997) as f32 - 498.0) / 1e3).collect()).collect();
+            let kernels: [(&str, fn(&[f32], &[&[f32]], &mut [f32])); 3] = [("plain", kern::plain), ("fma", kern::fma), ("interleave", kern::interleave)];
+            for (name, f) in kernels {
+                let mut line = format!("{name:11}");
+                let (mut t1, mut ref1, mut exact) = (0.0, Vec::new(), true);
+                for m in [1usize, 2, 3, 4, 8] {
+                    let xr: Vec<&[f32]> = xs[..m].iter().map(|v| v.as_slice()).collect();
+                    let mut out = vec![0f32; m];
+                    let run = |res: &mut Vec<f32>, out: &mut Vec<f32>| {
+                        res.iter_mut().for_each(|v| *v = 0.0);
+                        for r in 0..rows {
+                            for c0 in (0..cols).step_by(256) {
+                                let xc: Vec<&[f32]> = xr.iter().map(|x| &x[c0..c0 + 256]).collect();
+                                f(&w[r * cols + c0..r * cols + c0 + 256], &xc, out);
+                                for t in 0..m { res[t * rows + r] += out[t]; }
+                            }
+                        }
+                    };
+                    let mut res = vec![0f32; rows * m];
+                    let mut best = f64::MAX;
+                    for _ in 0..5 {
+                        let t0 = Instant::now();
+                        run(&mut res, &mut out);
+                        best = best.min(t0.elapsed().as_secs_f64());
+                    }
+                    if m == 1 { ref1 = res[..rows].to_vec(); }
+                    let same = res[..rows].iter().zip(&ref1).all(|(a, b)| a.to_bits() == b.to_bits());
+                    if !same { exact = false; }
+                    if m == 1 { t1 = best; }
+                    line += &format!("  m={m}: {:5.2} ms ({:.2}x)", best * 1e3, best / t1);
+                }
+                println!("{line}  batch==single: {exact}");
+            }
+        }
         Some("cost") => {
             // time of one pass over k tokens (after a 200-token context), relative to k = 1
             let ctx: Vec<u32> = tok.encode(&"The quick brown fox jumps over the lazy dog. ".repeat(20));

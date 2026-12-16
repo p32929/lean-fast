@@ -87,6 +87,45 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     finish(acc, ra.iter().zip(rb).map(|(x, y)| x * y))
 }
 
+/// Kernel experiments (lf mm): candidate per-chunk dot products for `ms` tokens against one converted
+/// weight chunk. Each returns the per-token sums; the caller checks they are bit-identical to m = 1.
+pub mod kern {
+    use super::{finish, L};
+
+    /// current: one token at a time, `dot`
+    pub fn plain(w: &[f32], xs: &[&[f32]], out: &mut [f32]) {
+        for (o, x) in out.iter_mut().zip(xs) { *o = super::dot(w, x); }
+    }
+
+    /// FMA instruction where the CPU has it, otherwise identical to plain
+    pub fn fma(w: &[f32], xs: &[&[f32]], out: &mut [f32]) {
+        for (o, x) in out.iter_mut().zip(xs) {
+            let mut acc = [0f32; L];
+            for (a, b) in w.chunks_exact(L).zip(x.chunks_exact(L)) {
+                let (a, b): (&[f32; L], &[f32; L]) = (a.try_into().unwrap(), b.try_into().unwrap());
+                for i in 0..L {
+                    acc[i] = if cfg!(any(target_arch = "aarch64", target_feature = "fma")) { a[i].mul_add(b[i], acc[i]) } else { acc[i] + a[i] * b[i] };
+                }
+            }
+            *o = finish(acc, std::iter::empty());
+        }
+    }
+
+    /// weights walked once per 8-wide group; every token updates its own lanes in the same order as plain
+    pub fn interleave(w: &[f32], xs: &[&[f32]], out: &mut [f32]) {
+        let m = xs.len();
+        let mut acc = vec![[0f32; L]; m];
+        for j in (0..w.len()).step_by(L) {
+            let a: &[f32; L] = w[j..j + L].try_into().unwrap();
+            for t in 0..m {
+                let b: &[f32; L] = xs[t][j..j + L].try_into().unwrap();
+                for i in 0..L { acc[t][i] += a[i] * b[i]; }
+            }
+        }
+        for t in 0..m { out[t] = finish(acc[t], std::iter::empty()); }
+    }
+}
+
 /// Pairwise tree sum of the lanes (fixed order), then the leftover tail in order.
 #[inline(always)]
 fn finish(mut acc: [f32; L], tail: impl Iterator<Item = f32>) -> f32 {
