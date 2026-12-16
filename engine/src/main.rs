@@ -140,8 +140,9 @@ fn bench<'a>(model: &Model, draft: Option<&'a Model<'a>>, pool: &Pool, tok: &Tok
     let prompts: Vec<_> = PROMPTS.iter().map(|(n, p)| (*n, tok.encode(&chat(p, false)))).collect();
     let mut configs: Vec<(String, Box<dyn Fn() -> Guesser<'a> + 'a>)> = vec![
         ("normal".into(), Box::new(|| Guesser::None)),
-        ("ngram n=4".into(), Box::new(|| Guesser::Ngram { n: 4 })),
-        ("ngram n=8".into(), Box::new(|| Guesser::Ngram { n: 8 })),
+        ("ngram fixed 4".into(), Box::new(|| Guesser::Ngram { n: 4, k: 4 })),
+        ("ngram adapt 8".into(), Box::new(|| Guesser::Ngram { n: 8, k: 1 })),
+        ("ngram adapt 16".into(), Box::new(|| Guesser::Ngram { n: 16, k: 1 })),
     ];
     if let Some(dm) = draft {
         for n in [1, 2, 3, 4] {

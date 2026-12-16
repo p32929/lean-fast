@@ -78,7 +78,7 @@ impl<'a> Server<'a> {
         let id = format!("chatcmpl-{}", now());
         let mut guesser = match self.draft {
             Some(dm) => Guesser::Draft { model: dm, cache: dm.new_cache(), n: self.guess_n },
-            None => Guesser::Ngram { n: self.guess_n },
+            None => Guesser::Ngram { n: self.guess_n, k: 1 },
         };
 
         if stream {

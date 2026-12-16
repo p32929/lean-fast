@@ -11,8 +11,9 @@ use crate::pool::Pool;
 
 pub enum Guesser<'a> {
     None,
-    /// copy what followed the most recent earlier occurrence of the last few tokens
-    Ngram { n: usize },
+    /// copy what followed the most recent earlier occurrence of the last few tokens.
+    /// `k` adapts: doubles after a fully accepted guess, shrinks to (accepted + 1) after a miss.
+    Ngram { n: usize, k: usize },
     /// a smaller model of the same family guesses n tokens greedily
     Draft { model: &'a Model<'a>, cache: Cache, n: usize },
 }
@@ -51,7 +52,7 @@ pub fn generate(model: &Model, pool: &Pool, prompt: &[u32], max_tokens: usize, g
         let k = left - 1;   // never guess past the end
         let draft: Vec<u32> = match guesser {
             Guesser::None => Vec::new(),
-            Guesser::Ngram { n } => ngram(&seq, (*n).min(k)),
+            Guesser::Ngram { n, k: cur } => ngram(&seq, (*n).min(*cur).min(k)),
             Guesser::Draft { model: dm, cache: dc, n } => {
                 let mut d = Vec::new();
                 // the draft model catches up on tokens it has not read yet, then guesses one at a time
@@ -81,6 +82,9 @@ pub fn generate(model: &Model, pool: &Pool, prompt: &[u32], max_tokens: usize, g
         cache.truncate(pos0 + 1 + a);
         if let Guesser::Draft { cache: dc, .. } = guesser {
             if dc.len > pos0 + 1 + a { dc.truncate(pos0 + 1 + a); }
+        }
+        if let Guesser::Ngram { n, k: cur } = guesser {
+            if !draft.is_empty() { *cur = if a == draft.len() { (*cur * 2).min(*n) } else { a + 1 }; }
         }
         st.steps += 1; st.drafted += draft.len(); st.accepted += a;
         for &t in draft[..a].iter().chain(std::iter::once(&next)) {
