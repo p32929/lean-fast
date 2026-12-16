@@ -140,9 +140,9 @@ fn bench<'a>(model: &Model, draft: Option<&'a Model<'a>>, pool: &Pool, tok: &Tok
     let prompts: Vec<_> = PROMPTS.iter().map(|(n, p)| (*n, tok.encode(&chat(p, false)))).collect();
     let mut configs: Vec<(String, Box<dyn Fn() -> Guesser<'a> + 'a>)> = vec![
         ("normal".into(), Box::new(|| Guesser::None)),
-        ("ngram fixed 4".into(), Box::new(|| Guesser::Ngram { n: 4, k: 4 })),
-        ("ngram adapt 8".into(), Box::new(|| Guesser::Ngram { n: 8, k: 1 })),
-        ("ngram adapt 16".into(), Box::new(|| Guesser::Ngram { n: 16, k: 1 })),
+        ("ngram <=2".into(), Box::new(|| Guesser::Ngram { n: 2, k: 2 })),
+        ("ngram <=3".into(), Box::new(|| Guesser::Ngram { n: 3, k: 3 })),
+        ("ngram <=4".into(), Box::new(|| Guesser::Ngram { n: 4, k: 4 })),
     ];
     if let Some(dm) = draft {
         for n in [1, 2, 3, 4] {
@@ -165,7 +165,7 @@ fn bench<'a>(model: &Model, draft: Option<&'a Model<'a>>, pool: &Pool, tok: &Tok
         let total = |r: &[(Vec<u32>, f64)]| r.iter().map(|x| x.0.len() as f64).sum::<f64>() / r.iter().map(|x| x.0.len() as f64 / x.1).sum::<f64>();
         let (t, bt) = (total(&res), total(&base));
         let per: Vec<String> = prompts.iter().zip(res.iter().zip(&base)).map(|((n, _), (r, b))| format!("{n}: {:.2}x", r.1 / b.1)).collect();
-        println!("{name:12} identical={same:<5} {t:6.2} tok/s ({:.2}x)  {}  | guesses right {acc}/{drafted}, {steps} steps",
+        println!("{name:14} identical={same:<5} {t:6.2} tok/s ({:.2}x)  {}  | guesses right {acc}/{drafted}, {steps} steps",
                  t / bt, per.join("  "));
     }
 }
