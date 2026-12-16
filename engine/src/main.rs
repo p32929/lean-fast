@@ -142,61 +142,60 @@ fn chat(msg: &str, think: bool) -> String {
     format!("<|im_start|>user\n{msg}<|im_end|>\n<|im_start|>assistant\n{}", if think { "" } else { "<think>\n\n</think>\n\n" })
 }
 
-/// Batch-invariance check: decode 48 tokens one at a time, then re-run chunks of K tokens in one pass and
-/// compare every score bit for bit.
+/// Exactness check on the real model: decode 48 tokens one at a time, then redo pieces of it as one batch, as a
+/// guess tree, and with certified scoring, and compare every score / choice bit for bit. Each test rebuilds the
+/// memory by one-at-a-time decoding (recurrent layers cannot be rewound arbitrarily).
 fn check(model: &Model, pool: &Pool, tok: &Tokenizer) {
     let prompt = tok.encode(&chat("Explain in detail how a refrigerator works.", false));
     let v = model.cfg.vocab;
-    let mut cache = model.new_cache();
-    model.forward(pool, &mut cache, &prompt[..prompt.len() - 1], &[]);
+    let base = prompt.len() - 1;
+    let replay = |n: usize, seq: &[u32]| {
+        let mut c = model.new_cache();
+        model.forward(pool, &mut c, &prompt[..base], &[]);
+        for i in 0..n { model.forward(pool, &mut c, &[seq[base + i]], &[]); }
+        c
+    };
     let mut seq = prompt.clone();
     let mut single = Vec::new();
+    let mut cache = replay(0, &seq);
     for _ in 0..48 {
         let l = model.forward(pool, &mut cache, &[*seq.last().unwrap()], &[0]);
         seq.push(argmax(&l));
         single.push(l);
     }
-    let base = prompt.len() - 1;
     let mut bad = 0;
     for off in [0, 17, 40] {
         for k in [2, 4, 8] {
-            cache.truncate(cache.len.min(base + off));
-            while cache.len < base + off { let t = seq[cache.len]; model.forward(pool, &mut cache, &[t], &[]); }   // one at a time
-            let chunk = &seq[base + off..base + off + k];
+            let mut cache = replay(off, &seq);
             let want: Vec<usize> = (0..k).collect();
-            let l = model.forward(pool, &mut cache, chunk, &want);
+            let l = model.forward(pool, &mut cache, &seq[base + off..base + off + k], &want);
             let diff = (0..k).map(|j| (0..v).filter(|&x| l[j * v + x].to_bits() != single[off + j][x].to_bits()).count()).sum::<usize>();
             println!("offset {off:2} batch {k}: {}", if diff == 0 { "bit-identical".to_string() } else { format!("DIFFERENT ({diff} values)") });
             bad += diff;
         }
     }
-    // tree check: root + [true next, fake] + true path continuing; the true-path nodes must give the same
-    // choices as one-at-a-time decoding, with and without certified scoring, and the kept cache must be right
+    // guess tree: root + [true next, fake] + the true path continuing; true-path nodes must give the same choices
+    // as one-at-a-time decoding (with and without certified scoring), and keeping the path must leave exactly the
+    // memory one-at-a-time decoding would have
     for off in [0, 21] {
-        cache.truncate(cache.len.min(base + off));
-        while cache.len < base + off { let t = seq[cache.len]; model.forward(pool, &mut cache, &[t], &[]); }
-        let t = &seq[base + off..base + off + 4];
-        let fake = (t[1] + 1) % v as u32;
-        let tokens = [t[0], t[1], fake, t[2], t[3]];
+        let t = &seq[base + off..base + off + 5];
+        let tokens = [t[0], t[1], (t[1] + 1) % v as u32, t[2], t[3]];
         let parents = [None, Some(0), Some(0), Some(1), Some(3)];
+        let want: Vec<u32> = (0..4).map(|j| argmax(&single[off + j])).collect();
         for certified in [false, true] {
-            let c = model.choices(pool, &mut cache, &tokens, &parents, &[0, 1, 3, 4], certified);
-            let want: Vec<u32> = (0..4).map(|j| argmax(&single[off + j])).collect();
+            let mut cache = replay(off, &seq);
+            let (c, _) = model.choices(pool, &mut cache, &tokens, &parents, &[0, 1, 3, 4], certified);
             let ok = c == want;
             println!("offset {off:2} tree (certified={certified}): {}", if ok { "same choices as one-at-a-time" } else { "DIFFERENT" });
             bad += !ok as usize;
-            if certified {
-                cache.keep_path(base + off, &[0, 1, 3, 4]);
-                let l = model.forward(pool, &mut cache, &[seq[base + off + 4]], &[0]);
-                let same = l.iter().zip(&single[off + 4]).all(|(a, b)| a.to_bits() == b.to_bits());
-                println!("offset {off:2} after keeping the path: {}", if same { "bit-identical" } else { "DIFFERENT" });
-                bad += !same as usize;
-            } else {
-                cache.truncate(base + off);
-            }
+            cache.keep_path(base + off, &[0, 1, 3, 4]);
+            let l = model.forward(pool, &mut cache, &[t[4]], &[0]);
+            let same = l.iter().zip(&single[off + 4]).all(|(a, b)| a.to_bits() == b.to_bits());
+            println!("offset {off:2} after keeping the path: {}", if same { "bit-identical" } else { "DIFFERENT" });
+            bad += !same as usize;
         }
     }
-    println!("RESULT: {}", if bad == 0 { "batch-invariant (lossless guess-and-check is exact)" } else { "NOT batch-invariant" });
+    println!("RESULT: {}", if bad == 0 { "exact (batch, tree and certified scoring all match one-at-a-time decoding)" } else { "NOT exact" });
     println!("text: {}", tok.decode(&seq[prompt.len()..]));
 }
 
@@ -209,6 +208,11 @@ fn bench<'a>(model: &Model, draft: Option<&'a Model>, pool: &Pool, tok: &Tokeniz
         ("+ ngram 1 branch".into(), true, Box::new(|| Guesser::Ngram { n: 4, k: 4, branches: 1 })),
         ("+ ngram tree 3".into(), true, Box::new(|| Guesser::Ngram { n: 4, k: 4, branches: 3 })),
     ];
+    if model.mtp.is_some() {
+        for n in [2, 3, 4] {
+            configs.push((format!("+ MTP n={n}"), true, Box::new(move || Guesser::Mtp { n })));
+        }
+    }
     if let Some(dm) = draft {
         for n in [2, 3] {
             configs.push((format!("+ draft n={n}"), true, Box::new(move || Guesser::Draft { model: dm, cache: dm.new_cache(), n, ngram: 0 })));

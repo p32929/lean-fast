@@ -16,6 +16,8 @@ pub enum Guesser<'a> {
     Ngram { n: usize, k: usize, branches: usize },
     /// a smaller model of the same family guesses `n` tokens greedily, plus `ngram` copied branches
     Draft { model: &'a Model, cache: Cache, n: usize, ngram: usize },
+    /// the model's own built-in multi-token-prediction head (Qwen3.5 / Qwen3.8) guesses `n` tokens
+    Mtp { n: usize },
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -46,7 +48,17 @@ pub fn generate(model: &Model, pool: &Pool, prompt: &[u32], max_tokens: usize, g
                 certified: bool, eos: &[u32], mut emit: impl FnMut(u32) -> bool) -> (Vec<u32>, Stats) {
     let mut cache = model.new_cache();
     let p = prompt.len();
-    model.forward(pool, &mut cache, &prompt[..p - 1], &[]);
+    // MTP: its memory, its first guess (token, its hidden state), and how many committed pairs it has read
+    let mut mtp: Option<(Cache, u32, Vec<f32>)> = None;
+    if let Guesser::Mtp { .. } = guesser {
+        let hs = model.hidden_states(pool, &mut cache, &prompt[..p - 1]);
+        let mut mc = model.mtp_cache();
+        // pair (token t+1, hidden of t) for every prompt position
+        let (g, o) = model.mtp_step(pool, &mut mc, &prompt[1..p], &hs);
+        mtp = Some((mc, g, o));
+    } else {
+        model.forward(pool, &mut cache, &prompt[..p - 1], &[]);
+    }
     if let Guesser::Draft { model: dm, cache: dc, .. } = guesser {
         *dc = dm.new_cache();
         dm.forward(pool, dc, &prompt[..p - 1], &[]);
@@ -72,6 +84,15 @@ pub fn generate(model: &Model, pool: &Pool, prompt: &[u32], max_tokens: usize, g
                 b.extend(ngram(&seq, (*n).min(k), *nb));
                 b
             }
+            Guesser::Mtp { n } => {
+                let (mc, g, o) = mtp.as_mut().unwrap();
+                let (mut t, mut hstate) = (*g, o.clone());
+                for i in 0..(*n).min(k) {
+                    chain_guess.push(t);
+                    if i + 1 < (*n).min(k) { (t, hstate) = model.mtp_step(pool, mc, &[t], &hstate); }   // speculative
+                }
+                vec![chain_guess.clone()]
+            }
         };
 
         // merge branches into a tree: node 0 = last token; tokens[i] has parent parents[i]
@@ -90,7 +111,8 @@ pub fn generate(model: &Model, pool: &Pool, prompt: &[u32], max_tokens: usize, g
         // check the whole tree in one pass: the model's own choice after every node
         let base = seq.len() - 1;
         let want: Vec<usize> = (0..tokens.len()).collect();
-        let choice = model.choices(pool, &mut cache, &tokens, &parents, &want, certified);
+        let mtp_len = mtp.as_ref().map(|m| m.0.len);
+        let (choice, hid) = model.choices(pool, &mut cache, &tokens, &parents, &want, certified);
 
         // walk down while the model's choice is one of the children (longest accepted branch)
         let mut path = vec![0];
@@ -104,6 +126,15 @@ pub fn generate(model: &Model, pool: &Pool, prompt: &[u32], max_tokens: usize, g
         let accepted: Vec<u32> = path[1..].iter().map(|&j| tokens[j]).collect();
         let next = choice[*path.last().unwrap()];
         cache.keep_path(base, &path);
+        if let (Some((mc, g, o)), Some(committed)) = (mtp.as_mut(), mtp_len) {
+            // drop the MTP's speculative entries, then feed it the newly committed (token, hidden) pairs
+            let committed = committed - (chain_guess.len().saturating_sub(1));
+            mc.truncate(committed);
+            let h = model.cfg.hidden;
+            let toks: Vec<u32> = path[1..].iter().map(|&j| tokens[j]).chain(std::iter::once(next)).collect();
+            let hs: Vec<f32> = path.iter().flat_map(|&j| hid[j * h..(j + 1) * h].iter().copied()).collect();
+            (*g, *o) = model.mtp_step(pool, mc, &toks, &hs);
+        }
 
         // guesser bookkeeping: forget its guesses past what was accepted; adapt the n-gram length
         match guesser {

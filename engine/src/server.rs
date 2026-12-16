@@ -27,7 +27,7 @@ impl<'a> Server<'a> {
     pub fn run(&self, addr: &str) {
         let listener = TcpListener::bind(addr).unwrap_or_else(|e| panic!("bind {addr}: {e}"));
         eprintln!("listening on http://{addr}  (model {}, guesser {})", self.name,
-                  if self.draft.is_some() { "draft model" } else { "n-gram" });
+                  if self.draft.is_some() { "draft model" } else if self.model.mtp.is_some() { "built-in MTP" } else { "n-gram" });
         for stream in listener.incoming().flatten() {
             if let Err(e) = self.handle(stream) { eprintln!("request error: {e}"); }
         }
@@ -79,6 +79,7 @@ impl<'a> Server<'a> {
         let name = quote(&self.name);
         let mut guesser = match self.draft {
             Some(dm) => Guesser::Draft { model: dm, cache: dm.new_cache(), n: self.guess_n, ngram: 2 },
+            None if self.model.mtp.is_some() => Guesser::Mtp { n: self.guess_n },
             None => Guesser::Ngram { n: self.guess_n, k: self.guess_n, branches: 3 },
         };
 

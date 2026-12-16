@@ -50,10 +50,15 @@ impl SafeTensors {
         Tensor { shape: shape.clone(), data: &self.maps[*fi][*s..*e] }
     }
 
-    /// Small tensors (norm weights) copied out as f32.
+    /// Small tensors (norms, gates, conv filters) copied out as f32, whether stored as BF16 or F32.
     pub fn f32_vec(&self, name: &str) -> Vec<f32> {
-        let t = self.bf16(name);
-        t.data.chunks_exact(2).map(|b| bf16(u16::from_le_bytes([b[0], b[1]]))).collect()
+        let (fi, dtype, _, s, e) = self.header.get(name).unwrap_or_else(|| panic!("missing tensor {name}"));
+        let d = &self.maps[*fi][*s..*e];
+        match dtype.as_str() {
+            "BF16" => d.chunks_exact(2).map(|b| bf16(u16::from_le_bytes([b[0], b[1]]))).collect(),
+            "F32" => d.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect(),
+            other => panic!("{name}: unsupported dtype {other}"),
+        }
     }
 }
 
