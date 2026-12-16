@@ -36,21 +36,8 @@ impl<'a> Mat<'a> {
 
     /// ys[i][r] = Σ_k W[r][k]·xs[i][k] for i < m, r in [r0, r1).
     /// Per chunk of 256 weights: 8-lane products, lanes summed in a fixed order, chunk sums added in order.
-    /// m == 1 converts and multiplies in one pass; m > 1 converts a chunk once and reuses it for every token.
-    /// Both do exactly the same float operations (BF16 -> f32 is exact), so results are bit-identical.
+    /// A chunk is converted to f32 once and reused for every token (BF16 -> f32 is exact).
     fn rows_range(&self, xs: &[f32], m: usize, ys: Out, ystride: usize, r0: usize, r1: usize) {
-        if m == 1 {
-            for r in r0..r1 {
-                let w = self.row16(r);
-                let mut acc = 0f32;
-                for c0 in (0..self.cols).step_by(CHUNK) {
-                    let n = CHUNK.min(self.cols - c0);
-                    acc += dot_bf16(&w[c0..c0 + n], &xs[c0..c0 + n]);
-                }
-                unsafe { *ys.ptr().add(r) = acc; }
-            }
-            return;
-        }
         let mut w = [0f32; CHUNK];
         let mut acc = vec![0f32; m];
         for r in r0..r1 {
@@ -98,19 +85,6 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
         for i in 0..L { acc[i] += x[i] * y[i]; }
     }
     finish(acc, ra.iter().zip(rb).map(|(x, y)| x * y))
-}
-
-/// Same operations as `dot`, with the BF16 weights converted on the fly (BF16 -> f32 is exact).
-#[inline(always)]
-pub fn dot_bf16(w: &[u16], x: &[f32]) -> f32 {
-    let mut acc = [0f32; L];
-    let (cw, cx) = (w.chunks_exact(L), x.chunks_exact(L));
-    let (rw, rx) = (cw.remainder(), cx.remainder());
-    for (a, b) in cw.zip(cx) {
-        let (a, b): (&[u16; L], &[f32; L]) = (a.try_into().unwrap(), b.try_into().unwrap());
-        for i in 0..L { acc[i] += bf16(a[i]) * b[i]; }
-    }
-    finish(acc, rw.iter().zip(rx).map(|(a, b)| bf16(*a) * b))
 }
 
 /// Pairwise tree sum of the lanes (fixed order), then the leftover tail in order.
