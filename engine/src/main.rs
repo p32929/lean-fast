@@ -65,8 +65,7 @@ fn main() {
             let (rows, cols) = (3072usize, 1024usize);
             let w: Vec<f32> = (0..rows * cols).map(|i| ((i * 7919 % 1000) as f32 - 500.0) / 1e3).collect();
             let xs: Vec<Vec<f32>> = (0..8).map(|t| (0..cols).map(|i| (((i + t * 31) * 104729 % 997) as f32 - 498.0) / 1e3).collect()).collect();
-            let kernels: [(&str, fn(&[&[f32]], &[&[f32]], &mut [f32])); 4] = [("plain", kern::plain::<false>), ("2x2 tile", kern::r2t2::<false>),
-                ("plain fma", kern::plain::<true>), ("2x2 fma", kern::r2t2::<true>)];
+            let kernels: [(&str, fn(&[&[f32]], &[&[f32]], &mut [f32])); 2] = [("plain", kern::plain), ("2x2 tile", kern::r2t2)];
             let mut ref1: Vec<f32> = Vec::new();
             for (name, f) in kernels {
                 let mut line = format!("{name:11}");
@@ -92,7 +91,7 @@ fn main() {
                         run(&mut res, &mut out);
                         best = best.min(t0.elapsed().as_secs_f64());
                     }
-                    if m == 1 && (name == "plain" || name == "plain fma") { ref1 = res[..rows].to_vec(); }   // per arithmetic family
+                    if m == 1 && name == "plain" { ref1 = res[..rows].to_vec(); }   // reference for every variant and m
                     let same = res[..rows].iter().zip(&ref1).all(|(a, b)| a.to_bits() == b.to_bits());
                     if !same { exact = false; }
                     if m == 1 { t1 = best; }

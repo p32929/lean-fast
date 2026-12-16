@@ -35,22 +35,30 @@ impl<'a> Mat<'a> {
     }
 
     /// ys[i][r] = Σ_k W[r][k]·xs[i][k] for i < m, r in [r0, r1).
-    /// Per chunk of 256 weights: 8-lane products, lanes summed in a fixed order, chunk sums added in order.
-    /// A chunk is converted to f32 once and reused for every token (BF16 -> f32 is exact).
+    /// Rows go in pairs; each 256-weight chunk is converted to f32 once and multiplied in 2-row x 2-token
+    /// tiles (kern::r2t2). Every (row, token) value is the same operations in the same order whatever m is,
+    /// so a batch is bit-identical to one token at a time.
     fn rows_range(&self, xs: &[f32], m: usize, ys: Out, ystride: usize, r0: usize, r1: usize) {
-        let mut w = [0f32; CHUNK];
-        let mut acc = vec![0f32; m];
-        for r in r0..r1 {
-            let row = self.row16(r);
+        let mut w = vec![0f32; 2 * CHUNK];
+        let mut acc = vec![0f32; 2 * m];
+        let mut part = vec![0f32; 2 * m];
+        let mut r = r0;
+        while r < r1 {
+            let nr = (r1 - r).min(2);
             acc.iter_mut().for_each(|a| *a = 0.0);
             for c0 in (0..self.cols).step_by(CHUNK) {
                 let n = CHUNK.min(self.cols - c0);
-                for (wj, &h) in w[..n].iter_mut().zip(&row[c0..c0 + n]) { *wj = bf16(h); }
-                for (i, a) in acc.iter_mut().enumerate() {
-                    *a += dot(&w[..n], &xs[i * self.cols + c0..i * self.cols + c0 + n]);
+                for k in 0..nr {
+                    let row = self.row16(r + k);
+                    for (wj, &h) in w[k * CHUNK..k * CHUNK + n].iter_mut().zip(&row[c0..c0 + n]) { *wj = bf16(h); }
                 }
+                let wr: Vec<&[f32]> = (0..nr).map(|k| &w[k * CHUNK..k * CHUNK + n]).collect();
+                let xc: Vec<&[f32]> = (0..m).map(|i| &xs[i * self.cols + c0..i * self.cols + c0 + n]).collect();
+                kern::r2t2(&wr, &xc, &mut part[..nr * m]);
+                for (a, p) in acc.iter_mut().zip(&part[..nr * m]) { *a += p; }
             }
-            for (i, a) in acc.iter().enumerate() { unsafe { *ys.ptr().add(i * ystride + r) = *a; } }
+            for k in 0..nr { for i in 0..m { unsafe { *ys.ptr().add(i * ystride + r + k) = acc[k * m + i]; } } }
+            r += nr;
         }
     }
 
@@ -93,11 +101,6 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
 pub mod kern {
     const K: usize = 16;
 
-    /// a*b + c; with FMA = true uses the fused instruction when the CPU has it (one rounding instead of two)
-    #[inline(always)]
-    fn ma<const FMA: bool>(a: f32, b: f32, c: f32) -> f32 {
-        if FMA && cfg!(any(target_arch = "aarch64", target_feature = "fma")) { a.mul_add(b, c) } else { c + a * b }
-    }
 
     #[inline(always)]
     fn tree(mut a: [f32; K]) -> f32 {
@@ -107,51 +110,22 @@ pub mod kern {
     }
 
     /// reference: one (row, token) pair at a time
-    pub fn plain<const FMA: bool>(w: &[&[f32]], xs: &[&[f32]], out: &mut [f32]) {
+    pub fn plain(w: &[&[f32]], xs: &[&[f32]], out: &mut [f32]) {
         let m = xs.len();
         for (r, wr) in w.iter().enumerate() {
             for (t, x) in xs.iter().enumerate() {
                 let mut acc = [0f32; K];
                 for (a, b) in wr.chunks_exact(K).zip(x.chunks_exact(K)) {
                     let (a, b): (&[f32; K], &[f32; K]) = (a.try_into().unwrap(), b.try_into().unwrap());
-                    for i in 0..K { acc[i] = ma::<FMA>(a[i], b[i], acc[i]); }
+                    for i in 0..K { acc[i] = acc[i] + a[i] * b[i]; }
                 }
                 out[r * m + t] = tree(acc);
             }
         }
     }
 
-    /// tile of 4 rows x 1 token: each x vector loaded once, used for 4 rows
-    pub fn r4(w: &[&[f32]], xs: &[&[f32]], out: &mut [f32]) {
-        let m = xs.len();
-        let n = w[0].len();
-        let mut r = 0;
-        while r + 4 <= w.len() {
-            let (w0, w1, w2, w3) = (w[r], w[r + 1], w[r + 2], w[r + 3]);
-            for (t, x) in xs.iter().enumerate() {
-                let (mut a0, mut a1, mut a2, mut a3) = ([0f32; K], [0f32; K], [0f32; K], [0f32; K]);
-                let mut j = 0;
-                while j < n {
-                    let xv: &[f32; K] = x[j..j + K].try_into().unwrap();
-                    let (v0, v1, v2, v3): (&[f32; K], &[f32; K], &[f32; K], &[f32; K]) = (
-                        w0[j..j + K].try_into().unwrap(), w1[j..j + K].try_into().unwrap(),
-                        w2[j..j + K].try_into().unwrap(), w3[j..j + K].try_into().unwrap());
-                    for i in 0..K {
-                        a0[i] += v0[i] * xv[i]; a1[i] += v1[i] * xv[i];
-                        a2[i] += v2[i] * xv[i]; a3[i] += v3[i] * xv[i];
-                    }
-                    j += K;
-                }
-                out[r * m + t] = tree(a0); out[(r + 1) * m + t] = tree(a1);
-                out[(r + 2) * m + t] = tree(a2); out[(r + 3) * m + t] = tree(a3);
-            }
-            r += 4;
-        }
-        plain::<false>(&w[r..], xs, &mut out[r * m..]);
-    }
-
     /// tile of 2 rows x 2 tokens: every loaded vector is used twice
-    pub fn r2t2<const FMA: bool>(w: &[&[f32]], xs: &[&[f32]], out: &mut [f32]) {
+    pub fn r2t2(w: &[&[f32]], xs: &[&[f32]], out: &mut [f32]) {
         let m = xs.len();
         let n = w[0].len();
         let mut r = 0;
@@ -166,8 +140,8 @@ pub mod kern {
                     let (v0, v1): (&[f32; K], &[f32; K]) = (w0[j..j + K].try_into().unwrap(), w1[j..j + K].try_into().unwrap());
                     let (y0, y1): (&[f32; K], &[f32; K]) = (x0[j..j + K].try_into().unwrap(), x1[j..j + K].try_into().unwrap());
                     for i in 0..K {
-                        a[i] = ma::<FMA>(v0[i], y0[i], a[i]); b[i] = ma::<FMA>(v0[i], y1[i], b[i]);
-                        c[i] = ma::<FMA>(v1[i], y0[i], c[i]); d[i] = ma::<FMA>(v1[i], y1[i], d[i]);
+                        a[i] = a[i] + v0[i] * y0[i]; b[i] = b[i] + v0[i] * y1[i];
+                        c[i] = c[i] + v1[i] * y0[i]; d[i] = d[i] + v1[i] * y1[i];
                     }
                     j += K;
                 }
@@ -178,13 +152,13 @@ pub mod kern {
             if t < m {
                 for rr in 0..2 {
                     let mut o = [0f32; 1];
-                    plain::<FMA>(&w[r + rr..r + rr + 1], &xs[t..t + 1], &mut o);
+                    plain(&w[r + rr..r + rr + 1], &xs[t..t + 1], &mut o);
                     out[(r + rr) * m + t] = o[0];
                 }
             }
             r += 2;
         }
-        if r < w.len() { plain::<FMA>(&w[r..], xs, &mut out[r * m..]); }
+        if r < w.len() { plain(&w[r..], xs, &mut out[r * m..]); }
     }
 }
 
